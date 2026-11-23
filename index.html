@@ -396,13 +396,17 @@
     let state = loadState();
     let currentView = 'chapters'; // 'chapters' | 'table' | 'chrono' | 'charts'
     let selectedMonth = CURRENT_REAL_MONTH;
+    let chapterGroupMode = 'chapters'; // 'chapters' | 'categories'
     let chapterSortMode = 'az'; // 'az' | 'za' | 'bal_asc' | 'bal_desc'
 
     // Estados de los gráficos
-    let chartMonthlyChapterFilter = 'all'; // 'all' o chapterId del libro activo
+    let chartMonthlyGroupBy = 'chapters'; // 'chapters' | 'categories'
+    let chartMonthlyChapterFilter = 'all'; // 'all' o chapterId o groupKey
     let chartInspectMonth = null;
-    let chartAnnualChapterFilter = 'all'; // 'all' o nombre normalizado del capítulo en el bloque
+    let chartAnnualGroupBy = 'chapters'; // 'chapters' | 'categories'
+    let chartAnnualChapterFilter = 'all'; // 'all' o nameKey o groupKey
     let chartInspectYear = null;
+    let chartDonutGroupBy = 'chapters'; // 'chapters' | 'categories'
     let chartDonutMode = 'year_expense'; // 'year_expense' | 'month_expense'
     let chartDonutMonth = CURRENT_REAL_MONTH;
 
@@ -448,10 +452,11 @@
 
     function ensureWorkspacesIntegrity(st) {
       if (!Array.isArray(st.workspaces) || st.workspaces.length === 0) {
-        st.workspaces = DEFAULT_WORKSPACES.map(w => ({ ...w }));
+        st.workspaces = DEFAULT_WORKSPACES.map(w => ({ ...w, groups: [] }));
       }
       st.workspaces.forEach(w => {
         w.closed = Boolean(w.closed);
+        if (!Array.isArray(w.groups)) w.groups = [];
       });
       const existingIds = new Set(st.workspaces.map(w => w.id));
       (st.books || []).forEach(b => {
@@ -459,18 +464,64 @@
           existingIds.add(b.category);
           const preset = DEFAULT_WORKSPACES.find(d => d.id === b.category);
           st.workspaces.push(preset
-            ? { ...preset, closed: false }
+            ? { ...preset, closed: false, groups: [] }
             : {
                 id: b.category,
                 name: b.category.charAt(0).toUpperCase() + b.category.slice(1),
                 icon: 'ph-folder',
                 color: 'sky',
-                closed: false
+                closed: false,
+                groups: []
               }
           );
         }
       });
+      // Sincroniza categorías existentes en capítulos dentro de workspace.groups si faltara alguna
+      st.workspaces.forEach(w => {
+        const gSet = new Set((w.groups || []).map(g => g.trim().toLowerCase()));
+        (st.books || []).filter(b => b.category === w.id).forEach(b => {
+          (b.chapters || []).forEach(c => {
+            if (c.groupName && c.groupName.trim()) {
+              const gClean = c.groupName.trim();
+              if (!gSet.has(gClean.toLowerCase())) {
+                gSet.add(gClean.toLowerCase());
+                w.groups.push(gClean);
+              }
+            }
+          });
+        });
+        w.groups.sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }));
+      });
       return st;
+    }
+
+    function getWorkspaceGroups(catId) {
+      const ws = getWorkspaceInfo(catId);
+      if (!Array.isArray(ws.groups)) ws.groups = [];
+      return [...ws.groups].sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }));
+    }
+
+    function getChapterGroupLabel(ch) {
+      return (ch && ch.groupName && ch.groupName.trim()) ? ch.groupName.trim() : 'Sin categoría';
+    }
+
+    function getChapterGroupKey(ch) {
+      return getChapterGroupLabel(ch).toLowerCase();
+    }
+
+    function buildGroupFilterOptionsHtml(groupsList, hasUncategorized, selectedValue, includeAllLabel = 'Todas las categorías') {
+      const sortedGroups = [...groupsList].sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }));
+      let html = includeAllLabel
+        ? `<option value="all" ${String(selectedValue) === 'all' ? 'selected' : ''}>${esc(includeAllLabel)}</option>`
+        : '';
+      html += sortedGroups.map(g => {
+        const key = g.trim().toLowerCase();
+        return `<option value="${esc(key)}" ${String(selectedValue) === key ? 'selected' : ''}>${esc(g)}</option>`;
+      }).join('');
+      if (hasUncategorized) {
+        html += `<option value="sin categoría" ${String(selectedValue) === 'sin categoría' ? 'selected' : ''} style="color:#78716C;">Sin categoría</option>`;
+      }
+      return html;
     }
 
     function loadState() {
@@ -864,15 +915,23 @@
 
       // 2. Filtro de Gráfico Evolución Mensual
       if (chartMonthlyChapterFilter !== 'all') {
-        const targetName = oldChartMonthlyCh ? (oldChartMonthlyCh.name || '').trim().toLowerCase() : '';
-        const match = targetName
-          ? newBook.chapters.find(c => (c.name || '').trim().toLowerCase() === targetName)
-          : null;
-        if (match) {
-          chartMonthlyChapterFilter = match.id;
+        if (chartMonthlyGroupBy === 'categories') {
+          const existsGroup = newBook.chapters.some(c => getChapterGroupKey(c) === chartMonthlyChapterFilter);
+          if (!existsGroup) {
+            chartMonthlyChapterFilter = 'all';
+            chartInspectMonth = null;
+          }
         } else {
-          chartMonthlyChapterFilter = 'all';
-          chartInspectMonth = null;
+          const targetName = oldChartMonthlyCh ? (oldChartMonthlyCh.name || '').trim().toLowerCase() : '';
+          const match = targetName
+            ? newBook.chapters.find(c => (c.name || '').trim().toLowerCase() === targetName)
+            : null;
+          if (match) {
+            chartMonthlyChapterFilter = match.id;
+          } else {
+            chartMonthlyChapterFilter = 'all';
+            chartInspectMonth = null;
+          }
         }
       }
 
@@ -895,7 +954,7 @@
     }
 
     // =========================================================================
-    // 5. VISTA 1: CAPÍTULOS
+    // 5. VISTA 1: CAPÍTULOS (POR CAPÍTULOS O POR CATEGORÍAS DEL BLOQUE)
     // =========================================================================
     function changeSelectedMonth(delta) {
       selectedMonth = (selectedMonth + delta + 12) % 12;
@@ -904,6 +963,11 @@
 
     function setSelectedMonth(m) {
       selectedMonth = parseInt(m, 10);
+      renderChaptersView();
+    }
+
+    function setChapterGroupMode(mode) {
+      chapterGroupMode = mode;
       renderChaptersView();
     }
 
@@ -928,6 +992,79 @@
       });
     }
 
+    function renderSingleChapterCard(ch, monthShort, cardKpiLabel) {
+      const isNeg = ch.balanceAtMonthEnd < -0.005;
+      const isClosed = ch.closed;
+      const groupName = ch.groupName && ch.groupName.trim() ? ch.groupName.trim() : '';
+
+      return `
+        <div onclick="openChapterModal('${ch.id}')"
+          class="${isClosed
+            ? 'bg-cream-200/75 border-stoneInk-400/40 opacity-75'
+            : 'bg-white hover:bg-cream-50 border-cream-300 shadow-sm'
+          } active:scale-[0.99] transition-all border rounded-2xl p-4 cursor-pointer">
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <h3 class="font-extrabold text-base ${isClosed ? 'text-stoneInk-500 line-through' : 'text-stoneInk-900'} truncate">
+                  ${esc(ch.name)}
+                </h3>
+                ${isClosed ? `
+                  <span class="text-[10px] font-extrabold uppercase tracking-wider bg-stoneInk-500 text-white px-2 py-0.5 rounded-md">
+                    Desactivado${ch.closedDate ? ' · ' + fmtDateShort(ch.closedDate) : ''}
+                  </span>
+                ` : ''}
+              </div>
+              <div class="flex items-center gap-1.5 flex-wrap mt-1">
+                ${groupName ? `
+                  <span class="inline-flex items-center gap-1 text-[10px] font-extrabold text-emeraldPro-700 bg-emeraldPro-50 border border-emeraldPro-700/20 px-2 py-0.5 rounded-md">
+                    <i class="ph-bold ph-tag text-[10px]"></i>
+                    ${esc(groupName)}
+                  </span>
+                ` : ''}
+                <span class="inline-flex items-center gap-1 text-[11px] font-semibold text-stoneInk-500 bg-cream-200/80 px-2 py-0.5 rounded-md">
+                  ${isClosed
+                    ? 'Capítulo desactivado'
+                    : `Cuota: <strong class="font-mono text-stoneInk-700">${fmtEur(ch.quota)}</strong>/mes`
+                  }
+                </span>
+              </div>
+            </div>
+
+            <div class="text-right shrink-0">
+              <span class="text-[10px] font-bold uppercase tracking-wider text-stoneInk-400 block whitespace-nowrap">${cardKpiLabel}</span>
+              <span class="font-mono text-xl font-extrabold tabular-nums whitespace-nowrap ${
+                isClosed ? 'text-stoneInk-500' : (isNeg ? 'text-terra-600' : 'text-emeraldPro-700')
+              }">
+                ${fmtEur(ch.balanceAtMonthEnd)}
+              </span>
+            </div>
+          </div>
+
+          <div class="mt-3.5 pt-3 border-t border-cream-200 grid grid-cols-3 gap-2 text-center">
+            <div class="bg-cream-100 rounded-xl p-2">
+              <span class="text-[10px] font-semibold text-stoneInk-500 block truncate">Inicio ${monthShort}</span>
+              <span class="font-mono text-xs font-bold tabular-nums whitespace-nowrap ${ch.monthStartBalance < -0.005 ? 'text-terra-600' : 'text-stoneInk-900'}">
+                ${fmtEur(ch.monthStartBalance)}
+              </span>
+            </div>
+            <div class="${isClosed ? 'bg-cream-100' : 'bg-emeraldPro-50'} rounded-xl p-2">
+              <span class="text-[10px] font-semibold ${isClosed ? 'text-stoneInk-500' : 'text-emeraldPro-700'} block truncate">Ingresado ${monthShort}</span>
+              <span class="font-mono text-xs font-bold tabular-nums whitespace-nowrap ${isClosed ? 'text-stoneInk-500' : 'text-emeraldPro-700'}">
+                +${fmtEur(ch.monthIncome)}
+              </span>
+            </div>
+            <div class="${isClosed ? 'bg-cream-100' : 'bg-terra-50'} rounded-xl p-2">
+              <span class="text-[10px] font-semibold ${isClosed ? 'text-stoneInk-500' : 'text-terra-600'} block truncate">Gastado ${monthShort}</span>
+              <span class="font-mono text-xs font-bold tabular-nums whitespace-nowrap ${isClosed ? 'text-stoneInk-500' : 'text-terra-600'}">
+                -${fmtEur(ch.monthExpense)}
+              </span>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
     function renderChaptersView() {
       const book = getActiveBook();
       const ws = getWorkspaceInfo(book.category);
@@ -944,7 +1081,6 @@
         ? 'Saldo disponible'
         : `Acum. cierre ${monthShort}`;
 
-      // Mostramos todos los capítulos: los activos arriba y los desactivados abajo en gris suave
       const visibleChapters = applyChapterSort(chapters);
 
       const emptyStateHtml = `
@@ -964,73 +1100,122 @@
         </div>
       `;
 
-      const cardsHtml = visibleChapters.length === 0
-        ? emptyStateHtml
-        : `<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            ${visibleChapters.map(ch => {
-              const isNeg = ch.balanceAtMonthEnd < -0.005;
-              const isClosed = ch.closed;
+      let contentHtml = '';
+      if (visibleChapters.length === 0) {
+        contentHtml = emptyStateHtml;
+      } else if (chapterGroupMode === 'categories') {
+        const groupMap = new Map();
+        visibleChapters.forEach(ch => {
+          const label = getChapterGroupLabel(ch);
+          const key = label.toLowerCase();
+          if (!groupMap.has(key)) {
+            groupMap.set(key, {
+              key,
+              label,
+              isUncategorized: key === 'sin categoría',
+              chapters: []
+            });
+          }
+          groupMap.get(key).chapters.push(ch);
+        });
 
+        let groupsArr = Array.from(groupMap.values()).map(g => {
+          const startSum = g.chapters.reduce((s, c) => s + c.monthStartBalance, 0);
+          const incSum = g.chapters.reduce((s, c) => s + c.monthIncome, 0);
+          const expSum = g.chapters.reduce((s, c) => s + c.monthExpense, 0);
+          const endSum = g.chapters.reduce((s, c) => s + c.balanceAtMonthEnd, 0);
+          const quotaSum = g.chapters.filter(c => !c.closed).reduce((s, c) => s + c.quota, 0);
+          return {
+            ...g,
+            startSum: Number(startSum.toFixed(2)),
+            incSum: Number(incSum.toFixed(2)),
+            expSum: Number(expSum.toFixed(2)),
+            endSum: Number(endSum.toFixed(2)),
+            quotaSum: Number(quotaSum.toFixed(2))
+          };
+        });
+
+        groupsArr.sort((a, b) => {
+          if (a.isUncategorized !== b.isUncategorized) return a.isUncategorized ? 1 : -1;
+          if (chapterSortMode === 'za') {
+            return b.label.localeCompare(a.label, 'es', { sensitivity: 'base' });
+          }
+          if (chapterSortMode === 'bal_asc') {
+            return a.endSum - b.endSum;
+          }
+          if (chapterSortMode === 'bal_desc') {
+            return b.endSum - a.endSum;
+          }
+          return a.label.localeCompare(b.label, 'es', { sensitivity: 'base' });
+        });
+
+        contentHtml = `
+          <div class="space-y-4">
+            ${groupsArr.map(grp => {
+              const isNeg = grp.endSum < -0.005;
               return `
-                <div onclick="openChapterModal('${ch.id}')"
-                  class="${isClosed
-                    ? 'bg-cream-200/75 border-stoneInk-400/40 opacity-75'
-                    : 'bg-white hover:bg-cream-50 border-cream-300 shadow-sm'
-                  } active:scale-[0.99] transition-all border rounded-2xl p-4 cursor-pointer">
-                  <div class="flex items-start justify-between gap-2">
-                    <div class="min-w-0">
-                      <div class="flex items-center gap-1.5 flex-wrap">
-                        <h3 class="font-extrabold text-base ${isClosed ? 'text-stoneInk-500 line-through' : 'text-stoneInk-900'} truncate">
-                          ${esc(ch.name)}
-                        </h3>
-                        ${isClosed ? `
-                          <span class="text-[10px] font-extrabold uppercase tracking-wider bg-stoneInk-500 text-white px-2 py-0.5 rounded-md">
-                            Desactivado${ch.closedDate ? ' · ' + fmtDateShort(ch.closedDate) : ''}
+                <div class="bg-cream-200/55 border border-cream-300 rounded-3xl p-3 space-y-2.5">
+                  <div class="bg-white border border-cream-300 rounded-2xl p-3.5 shadow-sm">
+                    <div class="flex items-start justify-between gap-2">
+                      <div class="min-w-0">
+                        <div class="flex items-center gap-1.5">
+                          <span class="w-7 h-7 rounded-lg ${grp.isUncategorized ? 'bg-stoneInk-400' : 'bg-emeraldPro-700'} text-white flex items-center justify-center shrink-0">
+                            <i class="ph-bold ph-tag text-sm"></i>
                           </span>
-                        ` : ''}
+                          <div class="min-w-0">
+                            <h3 class="font-extrabold text-sm sm:text-base text-stoneInk-900 truncate">${esc(grp.label)}</h3>
+                            <span class="text-[11px] font-semibold text-stoneInk-500 block">
+                              ${grp.chapters.length} ${grp.chapters.length === 1 ? 'capítulo' : 'capítulos'} · Cuota total: <strong class="font-mono text-stoneInk-700">${fmtEur(grp.quotaSum)}</strong>/mes
+                            </span>
+                          </div>
+                        </div>
                       </div>
-                      <span class="inline-flex items-center gap-1 mt-1 text-[11px] font-semibold text-stoneInk-500 bg-cream-200/80 px-2 py-0.5 rounded-md">
-                        ${isClosed
-                          ? 'Capítulo desactivado'
-                          : `Cuota: <strong class="font-mono text-stoneInk-700">${fmtEur(ch.quota)}</strong>/mes`
-                        }
-                      </span>
+
+                      <div class="text-right shrink-0">
+                        <span class="text-[10px] font-bold uppercase tracking-wider text-stoneInk-400 block whitespace-nowrap">${cardKpiLabel}</span>
+                        <span class="font-mono text-lg sm:text-xl font-extrabold tabular-nums whitespace-nowrap ${isNeg ? 'text-terra-600' : 'text-emeraldPro-700'}">
+                          ${fmtEur(grp.endSum)}
+                        </span>
+                      </div>
                     </div>
 
-                    <div class="text-right shrink-0">
-                      <span class="text-[10px] font-bold uppercase tracking-wider text-stoneInk-400 block whitespace-nowrap">${cardKpiLabel}</span>
-                      <span class="font-mono text-xl font-extrabold tabular-nums whitespace-nowrap ${
-                        isClosed ? 'text-stoneInk-500' : (isNeg ? 'text-terra-600' : 'text-emeraldPro-700')
-                      }">
-                        ${fmtEur(ch.balanceAtMonthEnd)}
-                      </span>
+                    <div class="mt-3 pt-2.5 border-t border-cream-200 grid grid-cols-3 gap-2 text-center">
+                      <div class="bg-cream-100 rounded-xl p-1.5">
+                        <span class="text-[10px] font-semibold text-stoneInk-500 block truncate">Inicio ${monthShort}</span>
+                        <span class="font-mono text-xs font-bold tabular-nums whitespace-nowrap ${grp.startSum < -0.005 ? 'text-terra-600' : 'text-stoneInk-900'}">
+                          ${fmtEur(grp.startSum)}
+                        </span>
+                      </div>
+                      <div class="bg-emeraldPro-50 rounded-xl p-1.5">
+                        <span class="text-[10px] font-semibold text-emeraldPro-700 block truncate">Ingresado ${monthShort}</span>
+                        <span class="font-mono text-xs font-bold tabular-nums whitespace-nowrap text-emeraldPro-700">
+                          +${fmtEur(grp.incSum)}
+                        </span>
+                      </div>
+                      <div class="bg-terra-50 rounded-xl p-1.5">
+                        <span class="text-[10px] font-semibold text-terra-600 block truncate">Gastado ${monthShort}</span>
+                        <span class="font-mono text-xs font-bold tabular-nums whitespace-nowrap text-terra-600">
+                          -${fmtEur(grp.expSum)}
+                        </span>
+                      </div>
                     </div>
                   </div>
 
-                  <div class="mt-3.5 pt-3 border-t border-cream-200 grid grid-cols-3 gap-2 text-center">
-                    <div class="bg-cream-100 rounded-xl p-2">
-                      <span class="text-[10px] font-semibold text-stoneInk-500 block truncate">Inicio ${monthShort}</span>
-                      <span class="font-mono text-xs font-bold tabular-nums whitespace-nowrap ${ch.monthStartBalance < -0.005 ? 'text-terra-600' : 'text-stoneInk-900'}">
-                        ${fmtEur(ch.monthStartBalance)}
-                      </span>
-                    </div>
-                    <div class="${isClosed ? 'bg-cream-100' : 'bg-emeraldPro-50'} rounded-xl p-2">
-                      <span class="text-[10px] font-semibold ${isClosed ? 'text-stoneInk-500' : 'text-emeraldPro-700'} block truncate">Ingresado ${monthShort}</span>
-                      <span class="font-mono text-xs font-bold tabular-nums whitespace-nowrap ${isClosed ? 'text-stoneInk-500' : 'text-emeraldPro-700'}">
-                        +${fmtEur(ch.monthIncome)}
-                      </span>
-                    </div>
-                    <div class="${isClosed ? 'bg-cream-100' : 'bg-terra-50'} rounded-xl p-2">
-                      <span class="text-[10px] font-semibold ${isClosed ? 'text-stoneInk-500' : 'text-terra-600'} block truncate">Gastado ${monthShort}</span>
-                      <span class="font-mono text-xs font-bold tabular-nums whitespace-nowrap ${isClosed ? 'text-stoneInk-500' : 'text-terra-600'}">
-                        -${fmtEur(ch.monthExpense)}
-                      </span>
-                    </div>
+                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pl-1.5 border-l-2 border-emeraldPro-700/25">
+                    ${grp.chapters.map(ch => renderSingleChapterCard(ch, monthShort, cardKpiLabel)).join('')}
                   </div>
                 </div>
               `;
             }).join('')}
-          </div>`;
+          </div>
+        `;
+      } else {
+        contentHtml = `
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            ${visibleChapters.map(ch => renderSingleChapterCard(ch, monthShort, cardKpiLabel)).join('')}
+          </div>
+        `;
+      }
 
       document.getElementById('view-chapters').innerHTML = `
         ${ws.closed ? `
@@ -1103,19 +1288,37 @@
           </div>
         </div>
 
-        <!-- Cabecera capítulos + selector desplegable de orden + botones -->
+        <!-- Cabecera: Conmutador Capítulos / Categorías + Orden + Gestionar Categorías + Botones -->
         <div class="mb-3 space-y-2.5">
-          <div class="flex items-center justify-between gap-2">
-            <h2 class="text-base font-extrabold text-stoneInk-900">Capítulos</h2>
-            <div class="relative shrink-0">
-              <select onchange="setChapterSortMode(this.value)" aria-label="Ordenar capítulos"
-                class="appearance-none bg-white border border-cream-300 rounded-xl pl-2.5 pr-7 py-1.5 text-[11px] font-extrabold text-stoneInk-700 focus:outline-none cursor-pointer shadow-sm">
-                <option value="az" ${chapterSortMode === 'az' ? 'selected' : ''}>Orden: A–Z</option>
-                <option value="za" ${chapterSortMode === 'za' ? 'selected' : ''}>Orden: Z–A</option>
-                <option value="bal_asc" ${chapterSortMode === 'bal_asc' ? 'selected' : ''}>Menor a mayor €</option>
-                <option value="bal_desc" ${chapterSortMode === 'bal_desc' ? 'selected' : ''}>Mayor a menor €</option>
-              </select>
-              <i class="ph-bold ph-caret-down text-[10px] text-stoneInk-500 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2"></i>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="grid grid-cols-2 gap-1 bg-cream-200 p-1 rounded-xl text-xs font-extrabold">
+              <button onclick="setChapterGroupMode('chapters')"
+                class="px-3 py-1.5 rounded-lg transition-all ${chapterGroupMode === 'chapters' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
+                Capítulos
+              </button>
+              <button onclick="setChapterGroupMode('categories')"
+                class="px-3 py-1.5 rounded-lg transition-all ${chapterGroupMode === 'categories' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
+                Categorías
+              </button>
+            </div>
+
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button onclick="openManageWorkspaceGroupsModal()" title="Gestionar categorías de ${esc(ws.name)}"
+                class="bg-white hover:bg-cream-50 border border-cream-300 rounded-xl px-2.5 py-1.5 text-[11px] font-extrabold text-emeraldPro-700 flex items-center gap-1 shadow-sm active:scale-95">
+                <i class="ph-bold ph-tag text-xs"></i>
+                <span>Categorías</span>
+              </button>
+
+              <div class="relative">
+                <select onchange="setChapterSortMode(this.value)" aria-label="Ordenar"
+                  class="appearance-none bg-white border border-cream-300 rounded-xl pl-2.5 pr-7 py-1.5 text-[11px] font-extrabold text-stoneInk-700 focus:outline-none cursor-pointer shadow-sm">
+                  <option value="az" ${chapterSortMode === 'az' ? 'selected' : ''}>Orden: A–Z</option>
+                  <option value="za" ${chapterSortMode === 'za' ? 'selected' : ''}>Orden: Z–A</option>
+                  <option value="bal_asc" ${chapterSortMode === 'bal_asc' ? 'selected' : ''}>Menor a mayor €</option>
+                  <option value="bal_desc" ${chapterSortMode === 'bal_desc' ? 'selected' : ''}>Mayor a menor €</option>
+                </select>
+                <i class="ph-bold ph-caret-down text-[10px] text-stoneInk-500 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2"></i>
+              </div>
             </div>
           </div>
 
@@ -1133,7 +1336,7 @@
           </div>
         </div>
 
-        ${cardsHtml}
+        ${contentHtml}
       `;
     }
 
@@ -1491,8 +1694,15 @@
     }
 
     // =========================================================================
-    // 7B. VISTA 4: GRÁFICOS ANALÍTICOS (MENSUAL + ANUAL CON FILTRO Y LIMPIAR)
+    // 7B. VISTA 4: GRÁFICOS ANALÍTICOS (POR CAPÍTULOS O POR CATEGORÍAS)
     // =========================================================================
+    function setChartMonthlyGroupBy(mode) {
+      chartMonthlyGroupBy = mode;
+      chartMonthlyChapterFilter = 'all';
+      chartInspectMonth = null;
+      renderChartsView();
+    }
+
     function setChartMonthlyChapterFilter(val) {
       chartMonthlyChapterFilter = val;
       renderChartsView();
@@ -1505,6 +1715,13 @@
       showToast('Filtro mensual limpiado');
     }
 
+    function setChartAnnualGroupBy(mode) {
+      chartAnnualGroupBy = mode;
+      chartAnnualChapterFilter = 'all';
+      chartInspectYear = null;
+      renderChartsView();
+    }
+
     function setChartAnnualChapterFilter(val) {
       chartAnnualChapterFilter = val;
       renderChartsView();
@@ -1515,6 +1732,11 @@
       chartInspectYear = null;
       renderChartsView();
       showToast('Filtro anual limpiado');
+    }
+
+    function setChartDonutGroupBy(mode) {
+      chartDonutGroupBy = mode;
+      renderChartsView();
     }
 
     function setChartDonutMode(mode) {
@@ -1670,11 +1892,6 @@
         return;
       }
 
-      if (chartMonthlyChapterFilter !== 'all' && !chapters.some(c => c.id === chartMonthlyChapterFilter)) {
-        chartMonthlyChapterFilter = 'all';
-        chartInspectMonth = null;
-      }
-
       let peakMonthIdx = 0;
       let peakMonthVal = 0;
       summary.monthlyExpense.forEach((v, idx) => {
@@ -1684,17 +1901,43 @@
         }
       });
 
-      // --- DATOS GRÁFICO 1: EVOLUCIÓN MENSUAL ---
+      // --- DATOS GRÁFICO 1: EVOLUCIÓN MENSUAL (POR CAPÍTULOS O POR CATEGORÍAS) ---
+      const activeBookGroups = Array.from(new Set(
+        chapters.filter(c => c.groupName && c.groupName.trim()).map(c => c.groupName.trim())
+      ));
+      const hasUncategorizedInActive = chapters.some(c => !c.groupName || !c.groupName.trim());
+
+      if (chartMonthlyChapterFilter !== 'all') {
+        if (chartMonthlyGroupBy === 'categories') {
+          const validKeys = new Set(activeBookGroups.map(g => g.toLowerCase()));
+          if (hasUncategorizedInActive) validKeys.add('sin categoría');
+          if (!validKeys.has(chartMonthlyChapterFilter)) {
+            chartMonthlyChapterFilter = 'all';
+            chartInspectMonth = null;
+          }
+        } else if (!chapters.some(c => c.id === chartMonthlyChapterFilter)) {
+          chartMonthlyChapterFilter = 'all';
+          chartInspectMonth = null;
+        }
+      }
+
       let mInitial = summary.totalInitial;
       let mIncomes = summary.monthlyIncome;
       let mExpenses = summary.monthlyExpense;
 
       if (chartMonthlyChapterFilter !== 'all') {
-        const targetCh = chapters.find(c => c.id === chartMonthlyChapterFilter);
-        if (targetCh) {
-          mInitial = targetCh.initialBalance;
-          mIncomes = Array.from({ length: 12 }, (_, m) => targetCh.byMonth[m].income);
-          mExpenses = Array.from({ length: 12 }, (_, m) => targetCh.byMonth[m].expense);
+        if (chartMonthlyGroupBy === 'categories') {
+          const matchingChs = chapters.filter(c => getChapterGroupKey(c) === chartMonthlyChapterFilter);
+          mInitial = matchingChs.reduce((s, c) => s + c.initialBalance, 0);
+          mIncomes = Array.from({ length: 12 }, (_, m) => matchingChs.reduce((s, c) => s + c.byMonth[m].income, 0));
+          mExpenses = Array.from({ length: 12 }, (_, m) => matchingChs.reduce((s, c) => s + c.byMonth[m].expense, 0));
+        } else {
+          const targetCh = chapters.find(c => c.id === chartMonthlyChapterFilter);
+          if (targetCh) {
+            mInitial = targetCh.initialBalance;
+            mIncomes = Array.from({ length: 12 }, (_, m) => targetCh.byMonth[m].income);
+            mExpenses = Array.from({ length: 12 }, (_, m) => targetCh.byMonth[m].expense);
+          }
         }
       }
 
@@ -1727,12 +1970,15 @@
           </p>
         `;
 
-      // --- DATOS GRÁFICO 2: EVOLUCIÓN ANUAL HISTÓRICA ---
+      const monthlyFilterOptionsHtml = chartMonthlyGroupBy === 'categories'
+        ? buildGroupFilterOptionsHtml(activeBookGroups, hasUncategorizedInActive, chartMonthlyChapterFilter, 'Todas las categorías')
+        : buildChapterFilterOptionsHtml(chapters, chartMonthlyChapterFilter, 'Todos los capítulos', 'id');
+
+      // --- DATOS GRÁFICO 2: EVOLUCIÓN ANUAL HISTÓRICA (POR CAPÍTULOS O POR CATEGORÍAS) ---
       const categoryBooksAsc = getBooksByCategory(book.category)
         .filter(b => b.year <= CURRENT_REAL_YEAR)
         .sort((a, b) => a.year - b.year);
 
-      // Un capítulo se considera activo si existe y está activo en el último año del bloque; si fue cerrado o ya no existe en el año más reciente, figura como desactivado
       const allCategoryBooksDesc = getBooksByCategory(book.category);
       const latestBookInCategory = allCategoryBooksDesc[0] || book;
       const activeKeysInLatest = new Set(
@@ -1742,6 +1988,9 @@
       );
 
       const allChaptersByKey = new Map();
+      const allHistoricalGroupsSet = new Set(getWorkspaceGroups(book.category));
+      let hasHistoricalUncategorized = false;
+
       categoryBooksAsc.forEach(b => {
         (b.chapters || []).forEach(c => {
           const cleanName = (c.name || '').trim();
@@ -1753,13 +2002,29 @@
               closed: !isCurrentlyActive
             });
           }
+          if (c.groupName && c.groupName.trim()) {
+            allHistoricalGroupsSet.add(c.groupName.trim());
+          } else {
+            hasHistoricalUncategorized = true;
+          }
         });
       });
 
       const annualPseudoChapters = Array.from(allChaptersByKey.values());
-      if (chartAnnualChapterFilter !== 'all' && !allChaptersByKey.has(chartAnnualChapterFilter)) {
-        chartAnnualChapterFilter = 'all';
-        chartInspectYear = null;
+      const annualHistoricalGroups = Array.from(allHistoricalGroupsSet);
+
+      if (chartAnnualChapterFilter !== 'all') {
+        if (chartAnnualGroupBy === 'categories') {
+          const validKeys = new Set(annualHistoricalGroups.map(g => g.toLowerCase()));
+          if (hasHistoricalUncategorized) validKeys.add('sin categoría');
+          if (!validKeys.has(chartAnnualChapterFilter)) {
+            chartAnnualChapterFilter = 'all';
+            chartInspectYear = null;
+          }
+        } else if (!allChaptersByKey.has(chartAnnualChapterFilter)) {
+          chartAnnualChapterFilter = 'all';
+          chartInspectYear = null;
+        }
       }
 
       const annualYearsLabels = categoryBooksAsc.map(b => String(b.year));
@@ -1773,6 +2038,16 @@
           annualIncomes.push(Number(analyzed.summary.totalIncome.toFixed(2)));
           annualExpenses.push(Number(analyzed.summary.totalExpense.toFixed(2)));
           annualCumulatives.push(Number(analyzed.summary.totalAnnualEnd.toFixed(2)));
+        } else if (chartAnnualGroupBy === 'categories') {
+          const matchingChs = analyzed.chapters.filter(
+            c => getChapterGroupKey(c) === chartAnnualChapterFilter
+          );
+          const inc = matchingChs.reduce((s, c) => s + c.totalIncome, 0);
+          const exp = matchingChs.reduce((s, c) => s + c.totalExpense, 0);
+          const endBal = matchingChs.reduce((s, c) => s + c.annualEndBalance, 0);
+          annualIncomes.push(Number(inc.toFixed(2)));
+          annualExpenses.push(Number(exp.toFixed(2)));
+          annualCumulatives.push(Number(endBal.toFixed(2)));
         } else {
           const matchingChs = analyzed.chapters.filter(
             c => (c.name || '').trim().toLowerCase() === chartAnnualChapterFilter
@@ -1813,20 +2088,51 @@
           </p>
         `;
 
-      // --- DATOS GRÁFICO 3: DISTRIBUCIÓN POR CAPÍTULOS (DONUT) ---
+      const annualFilterOptionsHtml = chartAnnualGroupBy === 'categories'
+        ? buildGroupFilterOptionsHtml(annualHistoricalGroups, hasHistoricalUncategorized, chartAnnualChapterFilter, 'Todas las categorías')
+        : buildChapterFilterOptionsHtml(annualPseudoChapters, chartAnnualChapterFilter, 'Todos los capítulos', 'nameKey');
+
+      // --- DATOS GRÁFICO 3: DISTRIBUCIÓN POR CAPÍTULOS O CATEGORÍAS (DONUT) ---
       let donutTitle = '';
       let rawSlices = [];
 
-      if (chartDonutMode === 'month_expense') {
-        donutTitle = `Gastos en ${MONTHS_FULL[chartDonutMonth]} (${book.year})`;
-        rawSlices = chapters
-          .map((c, idx) => ({ name: c.name, value: Math.max(0, Number(c.monthExpense.toFixed(2))), color: CHART_PALETTE[idx % CHART_PALETTE.length] }))
-          .filter(s => s.value > 0.005);
+      if (chartDonutGroupBy === 'categories') {
+        const grpTotals = new Map();
+        chapters.forEach(c => {
+          const label = getChapterGroupLabel(c);
+          const val = chartDonutMode === 'month_expense'
+            ? Number(c.monthExpense.toFixed(2))
+            : Number(c.totalExpense.toFixed(2));
+          grpTotals.set(label, Number(((grpTotals.get(label) || 0) + val).toFixed(2)));
+        });
+
+        donutTitle = chartDonutMode === 'month_expense'
+          ? `Gastos por categoría en ${MONTHS_FULL[chartDonutMonth]} (${book.year})`
+          : `Gastos acumulados por categoría en ${book.year}`;
+
+        let idx = 0;
+        grpTotals.forEach((val, name) => {
+          if (val > 0.005) {
+            rawSlices.push({
+              name,
+              value: val,
+              color: CHART_PALETTE[idx % CHART_PALETTE.length]
+            });
+            idx++;
+          }
+        });
       } else {
-        donutTitle = `Gastos acumulados en ${book.year}`;
-        rawSlices = chapters
-          .map((c, idx) => ({ name: c.name, value: Math.max(0, c.totalExpense), color: CHART_PALETTE[idx % CHART_PALETTE.length] }))
-          .filter(s => s.value > 0.005);
+        if (chartDonutMode === 'month_expense') {
+          donutTitle = `Gastos por capítulo en ${MONTHS_FULL[chartDonutMonth]} (${book.year})`;
+          rawSlices = chapters
+            .map((c, idx) => ({ name: c.name, value: Math.max(0, Number(c.monthExpense.toFixed(2))), color: CHART_PALETTE[idx % CHART_PALETTE.length] }))
+            .filter(s => s.value > 0.005);
+        } else {
+          donutTitle = `Gastos acumulados por capítulo en ${book.year}`;
+          rawSlices = chapters
+            .map((c, idx) => ({ name: c.name, value: Math.max(0, c.totalExpense), color: CHART_PALETTE[idx % CHART_PALETTE.length] }))
+            .filter(s => s.value > 0.005);
+        }
       }
 
       rawSlices.sort((a, b) => b.value - a.value);
@@ -1925,7 +2231,7 @@
           </div>
         </div>
 
-        <!-- Gráfico 1: Evolución Mensual con filtro por capítulo y botón limpiar -->
+        <!-- Gráfico 1: Evolución Mensual (por Capítulos o por Categorías) -->
         <div class="bg-white border border-cream-300 rounded-2xl p-4 shadow-sm space-y-3">
           <div class="flex flex-wrap items-start justify-between gap-2">
             <div>
@@ -1933,11 +2239,22 @@
               <p class="text-[11px] text-stoneInk-500">Ingresos y gastos por mes frente al saldo acumulado</p>
             </div>
 
-            <div class="flex items-center gap-1.5 shrink-0">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <div class="grid grid-cols-2 gap-0.5 bg-cream-200 p-0.5 rounded-xl text-[10px] font-extrabold">
+                <button onclick="setChartMonthlyGroupBy('chapters')"
+                  class="px-2 py-1 rounded-lg transition-all ${chartMonthlyGroupBy === 'chapters' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
+                  Capítulos
+                </button>
+                <button onclick="setChartMonthlyGroupBy('categories')"
+                  class="px-2 py-1 rounded-lg transition-all ${chartMonthlyGroupBy === 'categories' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
+                  Categorías
+                </button>
+              </div>
+
               <div class="relative">
-                <select onchange="setChartMonthlyChapterFilter(this.value)" aria-label="Filtrar evolución mensual por capítulo"
-                  class="appearance-none bg-cream-100 border border-cream-300 rounded-xl pl-2.5 pr-7 py-1.5 text-[11px] font-extrabold text-stoneInk-800 focus:outline-none cursor-pointer max-w-[165px] truncate">
-                  ${buildChapterFilterOptionsHtml(chapters, chartMonthlyChapterFilter, 'Todos los capítulos', 'id')}
+                <select onchange="setChartMonthlyChapterFilter(this.value)" aria-label="Filtrar evolución mensual"
+                  class="appearance-none bg-cream-100 border border-cream-300 rounded-xl pl-2.5 pr-7 py-1.5 text-[11px] font-extrabold text-stoneInk-800 focus:outline-none cursor-pointer max-w-[160px] truncate">
+                  ${monthlyFilterOptionsHtml}
                 </select>
                 <i class="ph-bold ph-caret-down text-[10px] text-stoneInk-500 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2"></i>
               </div>
@@ -1968,7 +2285,7 @@
           ${inspectedMonthBannerHtml}
         </div>
 
-        <!-- Gráfico 2: Evolución Anual Histórica con filtro por capítulo y botón limpiar -->
+        <!-- Gráfico 2: Evolución Anual Histórica (por Capítulos o por Categorías) -->
         <div class="bg-white border border-cream-300 rounded-2xl p-4 shadow-sm space-y-3">
           <div class="flex flex-wrap items-start justify-between gap-2">
             <div>
@@ -1976,11 +2293,22 @@
               <p class="text-[11px] text-stoneInk-500">Ingresos y gastos anuales frente al saldo acumulado</p>
             </div>
 
-            <div class="flex items-center gap-1.5 shrink-0">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <div class="grid grid-cols-2 gap-0.5 bg-cream-200 p-0.5 rounded-xl text-[10px] font-extrabold">
+                <button onclick="setChartAnnualGroupBy('chapters')"
+                  class="px-2 py-1 rounded-lg transition-all ${chartAnnualGroupBy === 'chapters' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
+                  Capítulos
+                </button>
+                <button onclick="setChartAnnualGroupBy('categories')"
+                  class="px-2 py-1 rounded-lg transition-all ${chartAnnualGroupBy === 'categories' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
+                  Categorías
+                </button>
+              </div>
+
               <div class="relative">
-                <select onchange="setChartAnnualChapterFilter(this.value)" aria-label="Filtrar evolución anual por capítulo"
-                  class="appearance-none bg-cream-100 border border-cream-300 rounded-xl pl-2.5 pr-7 py-1.5 text-[11px] font-extrabold text-stoneInk-800 focus:outline-none cursor-pointer max-w-[165px] truncate">
-                  ${buildChapterFilterOptionsHtml(annualPseudoChapters, chartAnnualChapterFilter, 'Todos los capítulos', 'nameKey')}
+                <select onchange="setChartAnnualChapterFilter(this.value)" aria-label="Filtrar evolución anual"
+                  class="appearance-none bg-cream-100 border border-cream-300 rounded-xl pl-2.5 pr-7 py-1.5 text-[11px] font-extrabold text-stoneInk-800 focus:outline-none cursor-pointer max-w-[160px] truncate">
+                  ${annualFilterOptionsHtml}
                 </select>
                 <i class="ph-bold ph-caret-down text-[10px] text-stoneInk-500 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2"></i>
               </div>
@@ -2011,22 +2339,33 @@
           ${inspectedYearBannerHtml}
         </div>
 
-        <!-- Gráfico 3: Distribución por Capítulos (Donut) -->
+        <!-- Gráfico 3: Distribución (por Capítulos o por Categorías) -->
         <div class="bg-white border border-cream-300 rounded-2xl p-4 shadow-sm space-y-3">
           <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
-              <h3 class="font-extrabold text-sm text-stoneInk-900">Distribución por Capítulos</h3>
+              <h3 class="font-extrabold text-sm text-stoneInk-900">Distribución</h3>
               <p class="text-[11px] text-stoneInk-500">${donutTitle}</p>
             </div>
 
             <div class="flex flex-wrap items-center gap-1.5">
-              <div class="grid grid-cols-2 gap-1 bg-cream-200 p-1 rounded-xl text-[11px] font-extrabold">
+              <div class="grid grid-cols-2 gap-0.5 bg-cream-200 p-0.5 rounded-xl text-[10px] font-extrabold">
+                <button onclick="setChartDonutGroupBy('chapters')"
+                  class="px-2 py-1.5 rounded-lg transition-all ${chartDonutGroupBy === 'chapters' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
+                  Capítulos
+                </button>
+                <button onclick="setChartDonutGroupBy('categories')"
+                  class="px-2 py-1.5 rounded-lg transition-all ${chartDonutGroupBy === 'categories' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
+                  Categorías
+                </button>
+              </div>
+
+              <div class="grid grid-cols-2 gap-0.5 bg-cream-200 p-0.5 rounded-xl text-[10px] font-extrabold">
                 <button onclick="setChartDonutMode('year_expense')"
-                  class="px-3 py-1.5 rounded-lg transition-all ${chartDonutMode !== 'month_expense' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
+                  class="px-2.5 py-1.5 rounded-lg transition-all ${chartDonutMode !== 'month_expense' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
                   Gtos Año
                 </button>
                 <button onclick="setChartDonutMode('month_expense')"
-                  class="px-3 py-1.5 rounded-lg transition-all ${chartDonutMode === 'month_expense' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
+                  class="px-2.5 py-1.5 rounded-lg transition-all ${chartDonutMode === 'month_expense' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
                   Por Mes
                 </button>
               </div>
@@ -2492,6 +2831,7 @@
           .map((c, idx) => ({
             id: `ch_${cat}_${targetYear}_${Date.now()}_${idx}`,
             name: c.name,
+            groupName: c.groupName || '',
             initialBalance: c.annualEndBalance,
             quota: c.quota,
             closed: false,
@@ -2526,6 +2866,7 @@
           name: srcCh.name,
           initialBalance: 0,
           quota: Number(srcCh.quota) || 0,
+          groupName: srcCh.groupName || '',
           closed: false,
           closedDate: null,
           closedMonth: null
@@ -2713,18 +3054,29 @@
                     class="w-full bg-cream-100 border border-cream-300 rounded-xl px-2.5 py-2 text-xs font-bold" />
                 </div>
                 <div>
-                  <label class="block text-[11px] font-semibold text-stoneInk-500 mb-1">Cuota mensual (€)</label>
+                  <label class="block text-[11px] font-semibold text-stoneInk-500 mb-1">Categoría (agrupación)</label>
+                  <select id="cfgChGroup" onchange="handleGroupSelectChange(this, 'cfgChNewGroupBox')"
+                    class="w-full bg-cream-100 border border-cream-300 rounded-xl px-2.5 py-2 text-xs font-bold text-stoneInk-900">
+                    ${buildWorkspaceGroupSelectOptions(book.category, ch.groupName || '')}
+                  </select>
+                </div>
+              </div>
+              <div id="cfgChNewGroupBox" class="hidden">
+                <input type="text" id="cfgChNewGroupInput" placeholder="Nombre de la nueva categoría..."
+                  class="w-full bg-emeraldPro-50/50 border border-emeraldPro-700/40 rounded-xl px-3 py-2 text-xs font-bold text-stoneInk-900 focus:outline-none" />
+              </div>
+              <div class="grid grid-cols-12 gap-2 items-end">
+                <div class="col-span-4">
+                  <label class="block text-[11px] font-semibold text-stoneInk-500 mb-1">Cuota (€/mes)</label>
                   <input type="number" step="0.01" id="cfgChQuota" value="${ch.quota}" required
                     class="w-full bg-cream-100 border border-cream-300 rounded-xl px-2.5 py-2 font-mono text-xs font-bold" />
                 </div>
-              </div>
-              <div class="flex items-end gap-2">
-                <div class="flex-1">
-                  <label class="block text-[11px] font-semibold text-stoneInk-500 mb-1">Saldo inicial año (€)</label>
+                <div class="col-span-5">
+                  <label class="block text-[11px] font-semibold text-stoneInk-500 mb-1">Saldo inicial (€)</label>
                   <input type="number" step="0.01" id="cfgChInit" value="${ch.initialBalance}" required
                     class="w-full bg-cream-100 border border-cream-300 rounded-xl px-2.5 py-2 font-mono text-xs font-bold" />
                 </div>
-                <button type="submit" class="px-4 py-2 bg-emeraldPro-700 hover:bg-emeraldPro-600 text-white rounded-xl text-xs font-extrabold">
+                <button type="submit" class="col-span-3 py-2 bg-emeraldPro-700 hover:bg-emeraldPro-600 text-white rounded-xl text-xs font-extrabold">
                   Guardar
                 </button>
               </div>
@@ -3222,14 +3574,76 @@
       showToast('Saldo inicial actualizado');
     }
 
+    function buildWorkspaceGroupSelectOptions(catId, selectedGroup) {
+      const groups = getWorkspaceGroups(catId);
+      const selNorm = (selectedGroup || '').trim().toLowerCase();
+      let html = `<option value="" ${!selNorm ? 'selected' : ''}>Sin categoría</option>`;
+      html += groups.map(g => {
+        const isSel = g.trim().toLowerCase() === selNorm;
+        return `<option value="${esc(g)}" ${isSel ? 'selected' : ''}>${esc(g)}</option>`;
+      }).join('');
+      html += `<option value="__new__">+ Crear nueva categoría...</option>`;
+      return html;
+    }
+
+    function handleGroupSelectChange(selectEl, newBoxId) {
+      const box = document.getElementById(newBoxId);
+      if (!box) return;
+      if (selectEl.value === '__new__') {
+        box.classList.remove('hidden');
+        const inp = box.querySelector('input');
+        if (inp) inp.focus();
+      } else {
+        box.classList.add('hidden');
+      }
+    }
+
+    function resolveSelectedGroupName(catId, selectId, newInputId) {
+      const selVal = document.getElementById(selectId)?.value || '';
+      if (selVal === '__new__') {
+        const rawNew = (document.getElementById(newInputId)?.value || '').trim();
+        if (!rawNew) return '';
+        registerGroupInWorkspace(catId, rawNew);
+        return rawNew;
+      }
+      return selVal.trim();
+    }
+
+    function registerGroupInWorkspace(catId, groupName) {
+      const clean = (groupName || '').trim();
+      if (!clean) return;
+      const ws = getWorkspaces().find(w => w.id === catId);
+      if (!ws) return;
+      if (!Array.isArray(ws.groups)) ws.groups = [];
+      if (!ws.groups.some(g => g.trim().toLowerCase() === clean.toLowerCase())) {
+        ws.groups.push(clean);
+        ws.groups.sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }));
+      }
+    }
+
     function updateChapterConfig(e, chapterId) {
       e.preventDefault();
       const book = getActiveBook();
       const ch = book.chapters.find(c => c.id === chapterId);
       if (!ch) return;
-      ch.name = document.getElementById('cfgChName').value.trim();
+      const oldNameNorm = (ch.name || '').trim().toLowerCase();
+      const newName = document.getElementById('cfgChName').value.trim();
+      const chosenGroup = resolveSelectedGroupName(book.category, 'cfgChGroup', 'cfgChNewGroupInput');
+
+      ch.name = newName;
+      ch.groupName = chosenGroup;
       ch.quota = Number((parseFloat(document.getElementById('cfgChQuota').value) || 0).toFixed(2));
       ch.initialBalance = Number((parseFloat(document.getElementById('cfgChInit').value) || 0).toFixed(2));
+
+      getBooksByCategory(book.category).forEach(b => {
+        (b.chapters || []).forEach(otherCh => {
+          const oNorm = (otherCh.name || '').trim().toLowerCase();
+          if (oNorm === oldNameNorm || oNorm === newName.toLowerCase()) {
+            otherCh.groupName = chosenGroup;
+          }
+        });
+      });
+
       saveState();
       closeModal();
       renderAll();
@@ -3237,6 +3651,7 @@
     }
 
     function openNewChapterModal() {
+      const book = getActiveBook();
       openModal(`
         <div class="px-5 pt-4 pb-3 border-b border-cream-200 flex items-center justify-between bg-white">
           <h3 class="font-extrabold text-base text-stoneInk-900">Nuevo Capítulo</h3>
@@ -3250,6 +3665,18 @@
             <label class="block text-xs font-bold text-stoneInk-700 mb-1">Nombre del capítulo</label>
             <input type="text" id="newChTitle" required placeholder="Ej. Supermercado, Luz, Deporte..."
               class="w-full bg-white border border-cream-300 rounded-xl px-3.5 py-2.5 text-sm font-bold" />
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-stoneInk-700 mb-1">Categoría (para agrupar capítulos)</label>
+            <select id="newChGroupSelect" onchange="handleGroupSelectChange(this, 'newChGroupBox')"
+              class="w-full bg-white border border-cream-300 rounded-xl px-3.5 py-2.5 text-sm font-bold text-stoneInk-900">
+              ${buildWorkspaceGroupSelectOptions(book.category, '')}
+            </select>
+          </div>
+          <div id="newChGroupBox" class="hidden">
+            <label class="block text-xs font-bold text-emeraldPro-700 mb-1">Nombre de la nueva categoría</label>
+            <input type="text" id="newChNewGroupInput" placeholder="Ej. Suministros, Ocio y Viajes, Fijos..."
+              class="w-full bg-emeraldPro-50/50 border border-emeraldPro-700/40 rounded-xl px-3.5 py-2.5 text-sm font-bold text-stoneInk-900 focus:outline-none" />
           </div>
           <div class="grid grid-cols-2 gap-3">
             <div>
@@ -3275,10 +3702,12 @@
       const book = getActiveBook();
       const name = document.getElementById('newChTitle').value.trim();
       if (!name) return;
+      const groupName = resolveSelectedGroupName(book.category, 'newChGroupSelect', 'newChNewGroupInput');
 
       book.chapters.push({
         id: 'ch_' + Date.now(),
         name,
+        groupName,
         initialBalance: Number((parseFloat(document.getElementById('newChInitVal').value) || 0).toFixed(2)),
         quota: Number((parseFloat(document.getElementById('newChQuotaVal').value) || 0).toFixed(2)),
         closed: false,
@@ -3289,6 +3718,162 @@
       closeModal();
       renderAll();
       showToast(`Capítulo "${name}" creado`);
+    }
+
+    function openManageWorkspaceGroupsModal() {
+      const book = getActiveBook();
+      const ws = getWorkspaceInfo(book.category);
+      const groups = getWorkspaceGroups(book.category);
+
+      openModal(`
+        <div class="px-5 pt-4 pb-3 border-b border-cream-200 flex items-center justify-between bg-white">
+          <div>
+            <span class="text-[10px] font-extrabold uppercase tracking-wider text-emeraldPro-700 block">Bloque ${esc(ws.name)}</span>
+            <h3 class="font-extrabold text-base text-stoneInk-900">Categorías de capítulos</h3>
+          </div>
+          <button onclick="closeModal()" class="w-8 h-8 rounded-full bg-cream-200 flex items-center justify-center text-stoneInk-700">
+            <i class="ph-bold ph-x"></i>
+          </button>
+        </div>
+
+        <div class="p-5 overflow-y-auto space-y-4">
+          <p class="text-xs text-stoneInk-600 leading-relaxed">
+            Crea categorías personalizadas para agrupar capítulos dentro de <strong>${esc(ws.name)}</strong> y analizarlos juntos en la vista principal y en los gráficos.
+          </p>
+
+          <form onsubmit="addWorkspaceGroupFromModal(event)" class="flex gap-2">
+            <input type="text" id="manageNewGroupInput" required placeholder="Nueva categoría (ej. Suministros, Fijos...)"
+              class="flex-1 bg-white border border-cream-300 rounded-xl px-3.5 py-2.5 text-xs font-bold text-stoneInk-900 focus:outline-none" />
+            <button type="submit" class="px-4 py-2.5 rounded-xl bg-emeraldPro-700 hover:bg-emeraldPro-600 text-white text-xs font-extrabold shrink-0">
+              + Añadir
+            </button>
+          </form>
+
+          <div class="space-y-2 max-h-64 overflow-y-auto">
+            ${groups.length === 0
+              ? `<p class="text-xs text-stoneInk-400 text-center py-6 bg-white border border-cream-200 rounded-2xl">Aún no has creado categorías en ${esc(ws.name)}.</p>`
+              : groups.map((g, idx) => {
+                  const countInActive = book.chapters.filter(c => (c.groupName || '').trim().toLowerCase() === g.toLowerCase()).length;
+                  return `
+                    <div class="bg-white border border-cream-300 rounded-xl p-3 flex items-center justify-between gap-2">
+                      <div class="min-w-0">
+                        <p class="text-xs font-extrabold text-stoneInk-900 truncate">${esc(g)}</p>
+                        <span class="text-[10px] text-stoneInk-500">${countInActive} ${countInActive === 1 ? 'capítulo' : 'capítulos'} en ${book.year}</span>
+                      </div>
+                      <div class="flex items-center gap-1.5 shrink-0">
+                        <button type="button" onclick="promptRenameWorkspaceGroup(${idx})" title="Renombrar categoría"
+                          class="w-7 h-7 rounded-lg bg-cream-100 hover:bg-cream-200 text-stoneInk-700 flex items-center justify-center">
+                          <i class="ph-bold ph-pencil-simple text-xs"></i>
+                        </button>
+                        <button type="button" onclick="deleteWorkspaceGroup(${idx})" title="Eliminar categoría"
+                          class="w-7 h-7 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 flex items-center justify-center">
+                          <i class="ph-bold ph-trash text-xs"></i>
+                        </button>
+                      </div>
+                    </div>
+                  `;
+                }).join('')
+            }
+          </div>
+        </div>
+      `);
+    }
+
+    function addWorkspaceGroupFromModal(e) {
+      e.preventDefault();
+      const book = getActiveBook();
+      const inp = document.getElementById('manageNewGroupInput');
+      const val = (inp?.value || '').trim();
+      if (!val) return;
+      registerGroupInWorkspace(book.category, val);
+      saveState();
+      openManageWorkspaceGroupsModal();
+      renderAll();
+      showToast(`Categoría "${val}" añadida`);
+    }
+
+    function promptRenameWorkspaceGroup(idx) {
+      const book = getActiveBook();
+      const groups = getWorkspaceGroups(book.category);
+      const oldName = groups[idx];
+      if (!oldName) return;
+
+      openModal(`
+        <div class="px-5 pt-4 pb-3 border-b border-cream-200 flex items-center justify-between bg-white">
+          <h3 class="font-extrabold text-base text-stoneInk-900">Renombrar categoría</h3>
+          <button onclick="openManageWorkspaceGroupsModal()" class="w-8 h-8 rounded-full bg-cream-200 flex items-center justify-center text-stoneInk-700">
+            <i class="ph-bold ph-x"></i>
+          </button>
+        </div>
+        <form onsubmit="executeRenameWorkspaceGroup(event, '${esc(oldName)}')" class="p-5 space-y-4">
+          <div>
+            <label class="block text-xs font-bold text-stoneInk-700 mb-1">Nuevo nombre</label>
+            <input type="text" id="renameGroupNewInput" value="${esc(oldName)}" required
+              class="w-full bg-white border border-cream-300 rounded-xl px-3.5 py-2.5 text-sm font-bold text-stoneInk-900" />
+          </div>
+          <div class="flex gap-2">
+            <button type="button" onclick="openManageWorkspaceGroupsModal()"
+              class="flex-1 py-3 rounded-2xl bg-cream-200 text-stoneInk-800 font-extrabold text-xs">
+              Cancelar
+            </button>
+            <button type="submit"
+              class="flex-1 py-3 rounded-2xl bg-emeraldPro-700 text-white font-extrabold text-xs">
+              Guardar nombre
+            </button>
+          </div>
+        </form>
+      `);
+    }
+
+    function executeRenameWorkspaceGroup(e, oldName) {
+      e.preventDefault();
+      const book = getActiveBook();
+      const newName = (document.getElementById('renameGroupNewInput')?.value || '').trim();
+      if (!newName) return;
+      const ws = getWorkspaces().find(w => w.id === book.category);
+      if (!ws) return;
+
+      const oldNorm = oldName.trim().toLowerCase();
+      ws.groups = (ws.groups || []).filter(g => g.trim().toLowerCase() !== oldNorm);
+      registerGroupInWorkspace(book.category, newName);
+
+      getBooksByCategory(book.category).forEach(b => {
+        (b.chapters || []).forEach(c => {
+          if ((c.groupName || '').trim().toLowerCase() === oldNorm) {
+            c.groupName = newName;
+          }
+        });
+      });
+
+      saveState();
+      openManageWorkspaceGroupsModal();
+      renderAll();
+      showToast('Categoría renombrada');
+    }
+
+    function deleteWorkspaceGroup(idx) {
+      const book = getActiveBook();
+      const groups = getWorkspaceGroups(book.category);
+      const targetName = groups[idx];
+      if (!targetName) return;
+      const ws = getWorkspaces().find(w => w.id === book.category);
+      if (!ws) return;
+
+      const targetNorm = targetName.trim().toLowerCase();
+      ws.groups = (ws.groups || []).filter(g => g.trim().toLowerCase() !== targetNorm);
+
+      getBooksByCategory(book.category).forEach(b => {
+        (b.chapters || []).forEach(c => {
+          if ((c.groupName || '').trim().toLowerCase() === targetNorm) {
+            c.groupName = '';
+          }
+        });
+      });
+
+      saveState();
+      openManageWorkspaceGroupsModal();
+      renderAll();
+      showToast(`Categoría "${targetName}" eliminada`);
     }
 
     // --- F. GESTOR DE BLOQUES (DESACTIVAR, REACTIVAR, BORRAR PERMANENTEMENTE + CREAR AÑOS) ---
@@ -3941,6 +4526,7 @@
             .map((c, idx) => ({
               id: `ch_${cat}_${year}_${Date.now()}_${idx}`,
               name: c.name,
+              groupName: c.groupName || '',
               initialBalance: c.annualEndBalance,
               quota: c.quota,
               closed: false,
