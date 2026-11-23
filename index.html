@@ -409,7 +409,9 @@
     let chartDonutGroupBy = 'chapters'; // 'chapters' | 'categories'
     let chartDonutMode = 'year_expense'; // 'year_expense' | 'month_expense'
     let chartDonutMonth = CURRENT_REAL_MONTH;
-    let chartCapCompCategoryFilter = 'all'; // 'all' o groupKey
+    let chartCapCompGroupBy = 'chapters'; // 'chapters' | 'categories'
+    let chartCapCompCategoryFilter = 'all'; // 'all' o groupKey (cuando chartCapCompGroupBy === 'chapters')
+    let chartCapCompSortMode = 'exp_desc'; // 'exp_desc' | 'exp_asc' | 'inc_desc' | 'inc_asc' | 'bal_desc' | 'bal_asc' | 'az'
     let chartCapCompPeriodMode = 'year'; // 'year' | 'month'
     let chartCapCompMonth = CURRENT_REAL_MONTH;
     let chartCapCompInspectIdx = null;
@@ -1765,17 +1767,31 @@
       renderChartsView();
     }
 
+    function setChartCapCompGroupBy(mode) {
+      chartCapCompGroupBy = mode;
+      chartCapCompCategoryFilter = 'all';
+      chartCapCompInspectIdx = null;
+      renderChartsView();
+    }
+
     function setChartCapCompCategoryFilter(val) {
       chartCapCompCategoryFilter = val;
       chartCapCompInspectIdx = null;
       renderChartsView();
     }
 
-    function clearChartCapCompFilter() {
-      chartCapCompCategoryFilter = 'all';
+    function setChartCapCompSortMode(val) {
+      chartCapCompSortMode = val;
       chartCapCompInspectIdx = null;
       renderChartsView();
-      showToast('Filtro de comparativa limpiado');
+    }
+
+    function clearChartCapCompFilter() {
+      chartCapCompCategoryFilter = 'all';
+      chartCapCompSortMode = 'exp_desc';
+      chartCapCompInspectIdx = null;
+      renderChartsView();
+      showToast('Filtros de comparativa limpiados');
     }
 
     function setChartCapCompPeriodMode(mode) {
@@ -2238,7 +2254,7 @@
         ? `${annualYearsLabels[0]}–${annualYearsLabels[annualYearsLabels.length - 1]}`
         : `${annualYearsLabels[0] || book.year}`;
 
-// --- DATOS GRÁFICO EXTRA: COMPARATIVA DE TODOS LOS CAPÍTULOS (POR AÑO O POR MES, FILTRABLE POR CATEGORÍA) ---
+// --- DATOS GRÁFICO EXTRA: COMPARATIVA POR CAPÍTULOS O POR CATEGORÍAS (AÑO / MES, ORDENACIÓN Y FILTRO) ---
       if (chartCapCompCategoryFilter !== 'all') {
         const validKeys = new Set(activeBookGroups.map(g => g.toLowerCase()));
         if (hasUncategorizedInActive) validKeys.add('sin categoría');
@@ -2248,14 +2264,60 @@
         }
       }
 
-      const capCompFilteredChapters = chapters
-        .filter(c => chartCapCompCategoryFilter === 'all' || getChapterGroupKey(c) === chartCapCompCategoryFilter)
-        .sort((a, b) => {
-          const valA = chartCapCompPeriodMode === 'month' ? (a.monthExpense + a.monthIncome) : (a.totalExpense + a.totalIncome);
-          const valB = chartCapCompPeriodMode === 'month' ? (b.monthExpense + b.monthIncome) : (b.totalExpense + b.totalIncome);
-          if (Math.abs(valB - valA) > 0.005) return valB - valA;
-          return (a.name || '').localeCompare(b.name || '', 'es', { sensitivity: 'base' });
+      // Construir los elementos a graficar: o bien capítulos (filtrados por categoría si aplica), o bien categorías agregadas
+      let capCompItems = [];
+      if (chartCapCompGroupBy === 'categories') {
+        const grpMap = new Map();
+        chapters.forEach(c => {
+          const label = getChapterGroupLabel(c);
+          const key = label.toLowerCase();
+          if (!grpMap.has(key)) {
+            grpMap.set(key, {
+              name: label,
+              income: 0,
+              expense: 0,
+              balance: 0
+            });
+          }
+          const entry = grpMap.get(key);
+          entry.income += chartCapCompPeriodMode === 'month' ? c.monthIncome : c.totalIncome;
+          entry.expense += chartCapCompPeriodMode === 'month' ? c.monthExpense : c.totalExpense;
+          entry.balance += chartCapCompPeriodMode === 'month' ? c.balanceAtMonthEnd : c.annualEndBalance;
         });
+        capCompItems = Array.from(grpMap.values()).map(it => ({
+          name: it.name,
+          income: Number(it.income.toFixed(2)),
+          expense: Number(it.expense.toFixed(2)),
+          balance: Number(it.balance.toFixed(2))
+        }));
+      } else {
+        capCompItems = chapters
+          .filter(c => chartCapCompCategoryFilter === 'all' || getChapterGroupKey(c) === chartCapCompCategoryFilter)
+          .map(c => ({
+            name: c.name,
+            income: chartCapCompPeriodMode === 'month' ? Number(c.monthIncome.toFixed(2)) : Number(c.totalIncome.toFixed(2)),
+            expense: chartCapCompPeriodMode === 'month' ? Number(c.monthExpense.toFixed(2)) : Number(c.totalExpense.toFixed(2)),
+            balance: chartCapCompPeriodMode === 'month' ? Number(c.balanceAtMonthEnd.toFixed(2)) : Number(c.annualEndBalance.toFixed(2))
+          }));
+      }
+
+      // Aplicar ordenación elegida (ingresos, gastos o saldo: mayor a menor / menor a mayor, o A-Z)
+      capCompItems.sort((a, b) => {
+        if (chartCapCompSortMode === 'exp_desc') {
+          if (Math.abs(b.expense - a.expense) > 0.005) return b.expense - a.expense;
+        } else if (chartCapCompSortMode === 'exp_asc') {
+          if (Math.abs(a.expense - b.expense) > 0.005) return a.expense - b.expense;
+        } else if (chartCapCompSortMode === 'inc_desc') {
+          if (Math.abs(b.income - a.income) > 0.005) return b.income - a.income;
+        } else if (chartCapCompSortMode === 'inc_asc') {
+          if (Math.abs(a.income - b.income) > 0.005) return a.income - b.income;
+        } else if (chartCapCompSortMode === 'bal_desc') {
+          if (Math.abs(b.balance - a.balance) > 0.005) return b.balance - a.balance;
+        } else if (chartCapCompSortMode === 'bal_asc') {
+          if (Math.abs(a.balance - b.balance) > 0.005) return a.balance - b.balance;
+        }
+        return (a.name || '').localeCompare(b.name || '', 'es', { sensitivity: 'base' });
+      });
 
       const capCompFilterOptionsHtml = buildGroupFilterOptionsHtml(
         activeBookGroups,
@@ -2265,34 +2327,28 @@
       );
 
       let capCompChartBodyHtml = '';
-      if (capCompFilteredChapters.length === 0) {
+      if (capCompItems.length === 0) {
         capCompChartBodyHtml = `
           <div class="py-10 text-center text-xs text-stoneInk-500">
-            No hay capítulos en esta categoría para ${book.year}.
+            No hay elementos para mostrar en esta selección de ${book.year}.
           </div>
         `;
       } else {
-        const capLabelsShort = capCompFilteredChapters.map(c => {
-          const nm = (c.name || '').trim();
+        const capLabelsShort = capCompItems.map(it => {
+          const nm = (it.name || '').trim();
           return nm.length > 10 ? nm.slice(0, 9) + '…' : nm;
         });
-        const capIncomes = capCompFilteredChapters.map(c =>
-          chartCapCompPeriodMode === 'month' ? Number(c.monthIncome.toFixed(2)) : Number(c.totalIncome.toFixed(2))
-        );
-        const capExpenses = capCompFilteredChapters.map(c =>
-          chartCapCompPeriodMode === 'month' ? Number(c.monthExpense.toFixed(2)) : Number(c.totalExpense.toFixed(2))
-        );
-        const capBalances = capCompFilteredChapters.map(c =>
-          chartCapCompPeriodMode === 'month' ? Number(c.balanceAtMonthEnd.toFixed(2)) : Number(c.annualEndBalance.toFixed(2))
-        );
+        const capIncomes = capCompItems.map(it => it.income);
+        const capExpenses = capCompItems.map(it => it.expense);
+        const capBalances = capCompItems.map(it => it.balance);
 
-        if (chartCapCompInspectIdx !== null && (chartCapCompInspectIdx < 0 || chartCapCompInspectIdx >= capCompFilteredChapters.length)) {
+        if (chartCapCompInspectIdx !== null && (chartCapCompInspectIdx < 0 || chartCapCompInspectIdx >= capCompItems.length)) {
           chartCapCompInspectIdx = null;
         }
 
-        // Scrollable horizontal container when there are many chapters so labels stay crisp and legible
-        const minSvgWidth = Math.max(680, capCompFilteredChapters.length * 56);
-        const allValsCap = [...capIncomes, ...capExpenses, ...capBalances, 0];
+        const minSvgWidth = Math.max(680, capCompItems.length * 56);
+        // En el gráfico se representan SOLO ingresos y gastos (el saldo se muestra al tocar cada barra)
+        const allValsCap = [...capIncomes, ...capExpenses, 0];
         const maxValCap = Math.max(...allValsCap, 100);
         const minValCap = Math.min(...allValsCap, 0);
         const spanCap = Math.max(maxValCap - minValCap, 1);
@@ -2304,23 +2360,21 @@
         const padBCap = 32;
         const plotWCap = minSvgWidth - padLCap - padRCap;
         const plotHCap = svgHCap - padTCap - padBCap;
-        const colStepCap = plotWCap / capCompFilteredChapters.length;
+        const colStepCap = plotWCap / capCompItems.length;
 
         const yScaleCap = (val) => padTCap + ((maxValCap - val) / spanCap) * plotHCap;
         const yZeroCap = yScaleCap(0);
 
         let highlightCap = '';
         let barsCap = '';
-        let dotsCap = '';
         let labelsCap = '';
         let hitZonesCap = '';
 
-        for (let i = 0; i < capCompFilteredChapters.length; i++) {
+        for (let i = 0; i < capCompItems.length; i++) {
           const colLeft = padLCap + i * colStepCap;
           const cx = colLeft + colStepCap / 2;
           const inc = capIncomes[i] || 0;
           const exp = capExpenses[i] || 0;
-          const bal = capBalances[i] || 0;
           const isInsp = chartCapCompInspectIdx === i;
 
           if (isInsp) {
@@ -2329,7 +2383,7 @@
             `;
           }
 
-          const barW = Math.min(18, Math.max(7, colStepCap * 0.28));
+          const barW = Math.min(20, Math.max(8, colStepCap * 0.30));
           const yInc = yScaleCap(inc);
           const hInc = Math.max(0, yZeroCap - yInc);
           const yExp = yScaleCap(exp);
@@ -2338,11 +2392,6 @@
           barsCap += `
             <rect x="${(cx - barW - 1.5).toFixed(1)}" y="${yInc.toFixed(1)}" width="${barW.toFixed(1)}" height="${hInc.toFixed(1)}" rx="3" fill="#0F766E" opacity="0.9" />
             <rect x="${(cx + 1.5).toFixed(1)}" y="${yExp.toFixed(1)}" width="${barW.toFixed(1)}" height="${hExp.toFixed(1)}" rx="3" fill="#EA580C" opacity="0.9" />
-          `;
-
-          const yBal = yScaleCap(bal);
-          dotsCap += `
-            <circle cx="${cx.toFixed(1)}" cy="${yBal.toFixed(1)}" r="${isInsp ? 6.5 : 4.5}" fill="${isInsp ? '#0F766E' : '#1C1917'}" stroke="#FFFFFF" stroke-width="2" />
           `;
 
           labelsCap += `
@@ -2358,12 +2407,11 @@
 
         const capCompSvgHtml = `
           <div class="overflow-x-auto -mx-1 px-1 pb-1">
-            <div style="min-width: ${capCompFilteredChapters.length > 7 ? minSvgWidth + 'px' : '100%'};">
+            <div style="min-width: ${capCompItems.length > 7 ? minSvgWidth + 'px' : '100%'};">
               <svg viewBox="0 0 ${minSvgWidth} ${svgHCap}" class="w-full h-auto overflow-visible select-none">
                 ${highlightCap}
                 <line x1="${padLCap}" y1="${yZeroCap.toFixed(1)}" x2="${minSvgWidth - padRCap}" y2="${yZeroCap.toFixed(1)}" stroke="#E2DDD2" stroke-width="1.5" stroke-dasharray="4 3" />
                 ${barsCap}
-                ${dotsCap}
                 ${labelsCap}
                 ${hitZonesCap}
               </svg>
@@ -2375,9 +2423,11 @@
           ? `${MONTHS_FULL[chartCapCompMonth]} (${book.year})`
           : `Año ${book.year}`;
 
+        const entityLabelSingular = chartCapCompGroupBy === 'categories' ? 'categoría' : 'capítulo';
+
         const inspectedCapBannerHtml = chartCapCompInspectIdx !== null
           ? buildInspectedDetailBanner(
-              `${capCompFilteredChapters[chartCapCompInspectIdx].name} · ${capPeriodTitle}`,
+              `${capCompItems[chartCapCompInspectIdx].name} · ${capPeriodTitle}`,
               capIncomes[chartCapCompInspectIdx],
               capExpenses[chartCapCompInspectIdx],
               capBalances[chartCapCompInspectIdx],
@@ -2385,7 +2435,7 @@
             )
           : `
             <p class="text-[11px] text-stoneInk-400 text-center">
-              Toca cualquier capítulo en el gráfico para ver sus ingresos, gastos y saldo ${chartCapCompPeriodMode === 'month' ? 'en ' + MONTHS_FULL[chartCapCompMonth] : 'anual'}${capCompFilteredChapters.length > 7 ? ' · Desliza ↔ para ver todos' : ''}
+              Toca cualquier ${entityLabelSingular} en el gráfico para ver sus ingresos, gastos y saldo ${chartCapCompPeriodMode === 'month' ? 'en ' + MONTHS_FULL[chartCapCompMonth] : 'anual'}${capCompItems.length > 7 ? ' · Desliza ↔ para ver todos' : ''}
             </p>
           `;
 
@@ -2395,17 +2445,17 @@
 
         capCompChartBodyHtml = `
           <div class="grid grid-cols-3 gap-2 bg-cream-100 border border-cream-200 rounded-2xl p-2.5 text-center font-mono tabular-nums">
-            <div>
-              <span class="text-[9px] font-sans font-bold uppercase text-stoneInk-400 block">Ingresos selección</span>
-              <span class="text-xs font-extrabold text-emeraldPro-700 whitespace-nowrap">+${fmtEur(totalCapInc)}</span>
+            <div class="min-w-0">
+              <span class="text-[10px] font-sans font-bold uppercase text-stoneInk-400 block whitespace-nowrap">Ingresos</span>
+              <span class="text-xs sm:text-sm font-extrabold text-emeraldPro-700 whitespace-nowrap block mt-0.5">+${fmtEur(totalCapInc)}</span>
             </div>
-            <div>
-              <span class="text-[9px] font-sans font-bold uppercase text-stoneInk-400 block">Gastos selección</span>
-              <span class="text-xs font-extrabold text-terra-600 whitespace-nowrap">-${fmtEur(totalCapExp)}</span>
+            <div class="min-w-0">
+              <span class="text-[10px] font-sans font-bold uppercase text-stoneInk-400 block whitespace-nowrap">Gastos</span>
+              <span class="text-xs sm:text-sm font-extrabold text-terra-600 whitespace-nowrap block mt-0.5">-${fmtEur(totalCapExp)}</span>
             </div>
-            <div>
-              <span class="text-[9px] font-sans font-bold uppercase text-stoneInk-400 block">Saldo selección</span>
-              <span class="text-xs font-extrabold ${totalCapBal < -0.005 ? 'text-terra-600' : 'text-stoneInk-900'} whitespace-nowrap">${fmtEur(totalCapBal)}</span>
+            <div class="min-w-0">
+              <span class="text-[10px] font-sans font-bold uppercase text-stoneInk-400 block whitespace-nowrap">Saldo</span>
+              <span class="text-xs sm:text-sm font-extrabold ${totalCapBal < -0.005 ? 'text-terra-600' : 'text-stoneInk-900'} whitespace-nowrap block mt-0.5">${fmtEur(totalCapBal)}</span>
             </div>
           </div>
 
@@ -2417,33 +2467,50 @@
         `;
       }
 
+      const capCompTitle = chartCapCompGroupBy === 'categories'
+        ? `Comparativa por Categorías (${book.year})`
+        : `Comparativa por Capítulos (${book.year})`;
+
       const capCompSubtitle = chartCapCompPeriodMode === 'month'
-        ? `Ingresos, gastos y saldo por capítulo en ${MONTHS_FULL[chartCapCompMonth]} (${book.year})`
-        : `Ingresos, gastos y saldo acumulado por capítulo en todo ${book.year}`;
+        ? `Ingresos y gastos por ${chartCapCompGroupBy === 'categories' ? 'categoría' : 'capítulo'} en ${MONTHS_FULL[chartCapCompMonth]} (${book.year})`
+        : `Ingresos y gastos acumulados por ${chartCapCompGroupBy === 'categories' ? 'categoría' : 'capítulo'} en todo ${book.year}`;
 
       const capCompCardHtml = `
-        <!-- Gráfico 3: Comparativa por Capítulos (filtrable por Categoría y por Año / Mes) -->
+        <!-- Gráfico 3: Comparativa por Capítulos / Categorías (filtrable y ordenable) -->
         <div class="bg-white border border-cream-300 rounded-2xl p-4 shadow-sm space-y-3">
           <div class="flex flex-wrap items-start justify-between gap-2">
             <div>
-              <h3 class="font-extrabold text-sm text-stoneInk-900">Comparativa por Capítulos (${book.year})</h3>
+              <h3 class="font-extrabold text-sm text-stoneInk-900">${capCompTitle}</h3>
               <p class="text-[11px] text-stoneInk-500">${capCompSubtitle}</p>
             </div>
 
             <div class="flex flex-wrap items-center gap-1.5">
+              <!-- Conmutador Capítulos / Categorías -->
+              <div class="grid grid-cols-2 gap-0.5 bg-cream-200 p-0.5 rounded-xl text-[10px] font-extrabold">
+                <button onclick="setChartCapCompGroupBy('chapters')"
+                  class="px-2 py-1 rounded-lg transition-all ${chartCapCompGroupBy === 'chapters' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
+                  Capítulos
+                </button>
+                <button onclick="setChartCapCompGroupBy('categories')"
+                  class="px-2 py-1 rounded-lg transition-all ${chartCapCompGroupBy === 'categories' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
+                  Categorías
+                </button>
+              </div>
+
+              <!-- Conmutador Año / Por Mes -->
               <div class="grid grid-cols-2 gap-0.5 bg-cream-200 p-0.5 rounded-xl text-[10px] font-extrabold">
                 <button onclick="setChartCapCompPeriodMode('year')"
-                  class="px-2.5 py-1 rounded-lg transition-all ${chartCapCompPeriodMode === 'year' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
+                  class="px-2 py-1 rounded-lg transition-all ${chartCapCompPeriodMode === 'year' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
                   Año
                 </button>
                 <button onclick="setChartCapCompPeriodMode('month')"
-                  class="px-2.5 py-1 rounded-lg transition-all ${chartCapCompPeriodMode === 'month' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
+                  class="px-2 py-1 rounded-lg transition-all ${chartCapCompPeriodMode === 'month' ? 'bg-white text-stoneInk-900 shadow-sm' : 'text-stoneInk-600'}">
                   Por Mes
                 </button>
               </div>
 
               ${chartCapCompPeriodMode === 'month' ? `
-                <select onchange="setChartCapCompMonth(this.value)" aria-label="Seleccionar mes comparativa capítulos"
+                <select onchange="setChartCapCompMonth(this.value)" aria-label="Seleccionar mes comparativa"
                   class="bg-cream-100 border border-cream-300 rounded-xl px-2 py-1.5 text-[11px] font-extrabold text-stoneInk-900 focus:outline-none">
                   ${MONTHS_FULL.map((m, i) => `
                     <option value="${i}" ${i === chartCapCompMonth ? 'selected' : ''}>${m}</option>
@@ -2451,15 +2518,32 @@
                 </select>
               ` : ''}
 
+              ${chartCapCompGroupBy === 'chapters' ? `
+                <div class="relative">
+                  <select onchange="setChartCapCompCategoryFilter(this.value)" aria-label="Filtrar capítulos por categoría"
+                    class="appearance-none bg-cream-100 border border-cream-300 rounded-xl pl-2.5 pr-7 py-1.5 text-[11px] font-extrabold text-stoneInk-800 focus:outline-none cursor-pointer max-w-[155px] truncate">
+                    ${capCompFilterOptionsHtml}
+                  </select>
+                  <i class="ph-bold ph-caret-down text-[10px] text-stoneInk-500 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2"></i>
+                </div>
+              ` : ''}
+
+              <!-- Selector de ordenación -->
               <div class="relative">
-                <select onchange="setChartCapCompCategoryFilter(this.value)" aria-label="Filtrar capítulos por categoría"
-                  class="appearance-none bg-cream-100 border border-cream-300 rounded-xl pl-2.5 pr-7 py-1.5 text-[11px] font-extrabold text-stoneInk-800 focus:outline-none cursor-pointer max-w-[165px] truncate">
-                  ${capCompFilterOptionsHtml}
+                <select onchange="setChartCapCompSortMode(this.value)" aria-label="Ordenar comparativa"
+                  class="appearance-none bg-cream-100 border border-cream-300 rounded-xl pl-2.5 pr-7 py-1.5 text-[11px] font-extrabold text-stoneInk-800 focus:outline-none cursor-pointer">
+                  <option value="exp_desc" ${chartCapCompSortMode === 'exp_desc' ? 'selected' : ''}>Mayor a menor gasto</option>
+                  <option value="exp_asc" ${chartCapCompSortMode === 'exp_asc' ? 'selected' : ''}>Menor a mayor gasto</option>
+                  <option value="inc_desc" ${chartCapCompSortMode === 'inc_desc' ? 'selected' : ''}>Mayor a menor ingreso</option>
+                  <option value="inc_asc" ${chartCapCompSortMode === 'inc_asc' ? 'selected' : ''}>Menor a mayor ingreso</option>
+                  <option value="bal_desc" ${chartCapCompSortMode === 'bal_desc' ? 'selected' : ''}>Mayor a menor saldo</option>
+                  <option value="bal_asc" ${chartCapCompSortMode === 'bal_asc' ? 'selected' : ''}>Menor a mayor saldo</option>
+                  <option value="az" ${chartCapCompSortMode === 'az' ? 'selected' : ''}>Orden: A–Z</option>
                 </select>
                 <i class="ph-bold ph-caret-down text-[10px] text-stoneInk-500 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2"></i>
               </div>
 
-              <button onclick="clearChartCapCompFilter()" title="Limpiar filtro de categoría"
+              <button onclick="clearChartCapCompFilter()" title="Limpiar filtros y orden"
                 class="bg-terra-50 hover:bg-terra-100 text-terra-600 border border-terra-600/20 rounded-xl p-1.5 flex items-center justify-center transition-all active:scale-95">
                 <i class="ph-bold ph-broom text-sm"></i>
               </button>
@@ -2472,9 +2556,6 @@
             </span>
             <span class="flex items-center gap-1 text-terra-600">
               <span class="w-2.5 h-2.5 rounded-sm bg-terra-500 inline-block"></span> Gastos
-            </span>
-            <span class="flex items-center gap-1 text-stoneInk-900">
-              <span class="w-2.5 h-2.5 rounded-full bg-stoneInk-900 inline-block"></span> Saldo
             </span>
           </div>
 
