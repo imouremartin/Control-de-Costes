@@ -25,6 +25,15 @@
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
 
+  <!-- Registro del Service Worker para funcionamiento 100% offline en PWA -->
+  <script>
+    if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js').catch(() => {});
+      });
+    }
+  </script>
+
   <!-- Configuración PWA -->
   <script>
     (function initPWA() {
@@ -439,11 +448,16 @@
       }
     ];
 
-    firebase.initializeApp(firebaseConfig);
-    const fbAuth = firebase.auth();
-    const fbDb = firebase.firestore();
-    // Habilita caché offline persistente para trabajar incluso sin cobertura
-    fbDb.enablePersistence({ synchronizeTabs: true }).catch(() => {});
+    const hasFirebaseSDK = (typeof firebase !== 'undefined' && firebase && typeof firebase.initializeApp === 'function');
+    let fbAuth = null;
+    let fbDb = null;
+    if (hasFirebaseSDK) {
+      firebase.initializeApp(firebaseConfig);
+      fbAuth = firebase.auth();
+      fbDb = firebase.firestore();
+      // Habilita caché offline persistente para trabajar incluso sin cobertura
+      fbDb.enablePersistence({ synchronizeTabs: true }).catch(() => {});
+    }
 
     const AUTH_CACHE_KEY = 'mis_sobres_last_auth_v1';
     let currentAuthUser = null;
@@ -975,7 +989,7 @@
 
     async function pushStateToFirestore(targetState, silentOnOffline = true, mergeWithServerFirst = false) {
       if (!currentAuthUser || !currentSpaceInfo) return false;
-      if (!navigator.onLine) {
+      if (!navigator.onLine || !fbDb) {
         setPendingOfflineChanges(true);
         updateCloudSyncUI('offline');
         if (!silentOnOffline) {
@@ -6308,6 +6322,10 @@ ${capCompCardHtml}
     }
 
     function signInWithGoogle() {
+      if (!fbAuth || !hasFirebaseSDK) {
+        showToast('Necesitas conexión a internet para iniciar sesión por primera vez', 'error');
+        return;
+      }
       const provider = new firebase.auth.GoogleAuthProvider();
       provider.setCustomParameters({ prompt: 'select_account' });
       fbAuth.signInWithPopup(provider).catch(err => {
@@ -6330,7 +6348,7 @@ ${capCompCardHtml}
       currentAuthUser = null;
       currentSpaceInfo = null;
       closeModal(true);
-      fbAuth.signOut().catch(() => {});
+      if (fbAuth) fbAuth.signOut().catch(() => {});
       showAuthGateState('login');
     }
 
@@ -6415,6 +6433,13 @@ ${capCompCardHtml}
         state = ensureWorkspacesIntegrity(immediateLocal);
         showAuthGateState('app');
         renderAll();
+      }
+
+      if (!fbDb) {
+        updateCloudSyncUI('offline');
+        showAuthGateState('app');
+        renderAll();
+        return;
       }
 
       const docRef = fbDb.collection('workspaces_data').doc(spaceInfo.spaceId);
@@ -6529,41 +6554,37 @@ ${capCompCardHtml}
 
     window.addEventListener('DOMContentLoaded', () => {
       initChronoListeners();
-      showAuthGateState('loading');
 
       const cachedSession = loadCachedAuthProfile();
-      let authResolved = false;
 
-      // Si no hay internet al abrir la app (o tarda más de 2,5 s en responder Firebase Auth) y ya había una cuenta guardada,
-      // entramos inmediatamente en modo offline con sus datos locales como hace Google Drive.
-      if (cachedSession && !navigator.onLine) {
-        authResolved = true;
-        enterOfflineWorkspaceWithCachedSession(cachedSession, true);
+      // Si ya hay una sesión guardada en este dispositivo, abrimos la app AL INSTANTE con los datos locales
+      // (cero esperas, cero pantallas en blanco aunque estés sin cobertura o en modo avión).
+      if (cachedSession) {
+        enterOfflineWorkspaceWithCachedSession(cachedSession, !navigator.onLine);
+      } else {
+        showAuthGateState('loading');
       }
 
-      const offlineFallbackTimer = setTimeout(() => {
-        if (!authResolved && cachedSession) {
-          authResolved = true;
-          enterOfflineWorkspaceWithCachedSession(cachedSession, !navigator.onLine);
+      if (!fbAuth) {
+        if (!cachedSession) {
+          showAuthGateState('login');
         }
-      }, 2500);
+        return;
+      }
 
       fbAuth.onAuthStateChanged(async (user) => {
-        clearTimeout(offlineFallbackTimer);
-
         if (!user) {
-          // Si Firebase devuelve null porque no hay internet pero tenemos sesión recordada, mantenemos el acceso offline
-          if (!navigator.onLine && cachedSession) {
-            authResolved = true;
-            enterOfflineWorkspaceWithCachedSession(cachedSession, false);
+          // Si hay una sesión recordada en este móvil, NUNCA cerramos sesión automáticamente por falta de internet
+          // o fallo al renovar token offline. Solo se cierra sesión al pulsar "Cerrar sesión".
+          const stillCached = loadCachedAuthProfile();
+          if (stillCached) {
+            enterOfflineWorkspaceWithCachedSession(stillCached, false);
             return;
           }
 
-          authResolved = true;
           isOfflineSessionMode = false;
           currentAuthUser = null;
           currentSpaceInfo = null;
-          clearCachedAuthProfile();
           if (firestoreUnsubscribe) {
             firestoreUnsubscribe();
             firestoreUnsubscribe = null;
@@ -6574,7 +6595,6 @@ ${capCompCardHtml}
 
         const matchedSpace = resolveSpaceForEmail(user.email);
         if (!matchedSpace) {
-          authResolved = true;
           isOfflineSessionMode = false;
           currentAuthUser = user;
           currentSpaceInfo = null;
@@ -6583,7 +6603,6 @@ ${capCompCardHtml}
           return;
         }
 
-        authResolved = true;
         isOfflineSessionMode = !navigator.onLine;
         currentAuthUser = user;
         currentSpaceInfo = matchedSpace;
