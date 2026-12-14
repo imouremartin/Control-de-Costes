@@ -3024,6 +3024,8 @@ ${capCompCardHtml}
     // =========================================================================
     // 8. MODALES (REPARTO SUELDO, APUNTES, CAPÍTULOS, BLOQUES, AJUSTES)
     // =========================================================================
+    let returnToAuditAfterModal = false;
+
     function openModal(html) {
       document.getElementById('modalSlot').innerHTML = `
         <div class="bg-cream-50 w-full max-w-lg rounded-t-3xl sm:rounded-3xl shadow-2xl border border-cream-300 pointer-events-auto animate-sheet max-h-[92vh] flex flex-col overflow-hidden">
@@ -3033,7 +3035,13 @@ ${capCompCardHtml}
       document.getElementById('modalOverlay').classList.remove('hidden');
     }
 
-    function closeModal() {
+    function closeModal(forceCloseAll = false) {
+      if (!forceCloseAll && returnToAuditAfterModal) {
+        returnToAuditAfterModal = false;
+        openAuditHistoryModal(true);
+        return;
+      }
+      returnToAuditAfterModal = false;
       document.getElementById('modalOverlay').classList.add('hidden');
     }
 
@@ -5734,6 +5742,8 @@ ${capCompCardHtml}
         renderAll();
       }
 
+      returnToAuditAfterModal = true;
+
       if (resolved.kind === 'tx') {
         openTxModal(resolved.txId);
       } else if (resolved.kind === 'salary') {
@@ -5745,12 +5755,15 @@ ${capCompCardHtml}
       }
     }
 
-    function openAuditHistoryModal() {
-      auditFilterActor = 'all';
-      auditFilterCategory = 'all';
-      auditFilterSearch = '';
-      auditFilterDateFrom = '';
-      auditFilterDateTo = '';
+    function openAuditHistoryModal(preserveFilters = false) {
+      returnToAuditAfterModal = false;
+      if (!preserveFilters) {
+        auditFilterActor = 'all';
+        auditFilterCategory = 'all';
+        auditFilterSearch = '';
+        auditFilterDateFrom = '';
+        auditFilterDateTo = '';
+      }
 
       const logs = Array.isArray(state.auditLog) ? state.auditLog : [];
       const spaceLabel = currentSpaceInfo ? currentSpaceInfo.label : 'Espacio';
@@ -5783,7 +5796,7 @@ ${capCompCardHtml}
               class="w-8 h-8 rounded-full bg-cream-100 hover:bg-cream-200 flex items-center justify-center text-stoneInk-700">
               <i class="ph-bold ph-arrow-left"></i>
             </button>
-            <button onclick="closeModal()"
+            <button onclick="closeModal(true)"
               class="w-8 h-8 rounded-full bg-cream-200 flex items-center justify-center text-stoneInk-700">
               <i class="ph-bold ph-x"></i>
             </button>
@@ -5795,7 +5808,7 @@ ${capCompCardHtml}
           <div class="bg-white border border-cream-300 rounded-2xl p-3 space-y-2">
             <div class="relative">
               <i class="ph-bold ph-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-stoneInk-400 text-sm"></i>
-              <input type="search" id="auditSearchInput" placeholder="Buscar concepto, capítulo, importe..."
+              <input type="search" id="auditSearchInput" value="${esc(auditFilterSearch)}" placeholder="Buscar concepto, capítulo, importe..."
                 oninput="auditFilterSearch = this.value; renderAuditHistoryList();"
                 class="w-full bg-cream-100 border border-cream-300 focus:border-stoneInk-900 focus:bg-white rounded-xl pl-9 pr-3 py-2 text-xs font-semibold text-stoneInk-900 focus:outline-none" />
             </div>
@@ -5803,30 +5816,30 @@ ${capCompCardHtml}
             <div class="grid grid-cols-2 gap-2">
               <select id="auditActorSelect" onchange="auditFilterActor = this.value; renderAuditHistoryList();"
                 class="bg-cream-100 border border-cream-300 rounded-xl px-2.5 py-2 text-xs font-bold text-stoneInk-800 focus:outline-none">
-                <option value="all">Todas las personas</option>
-                ${actorList.map(em => `<option value="${esc(em)}">${esc(em)}</option>`).join('')}
+                <option value="all" ${auditFilterActor === 'all' ? 'selected' : ''}>Todas las personas</option>
+                ${actorList.map(em => `<option value="${esc(em)}" ${auditFilterActor === em ? 'selected' : ''}>${esc(em)}</option>`).join('')}
               </select>
 
               <select id="auditCategorySelect" onchange="auditFilterCategory = this.value; renderAuditHistoryList();"
                 class="bg-cream-100 border border-cream-300 rounded-xl px-2.5 py-2 text-xs font-bold text-stoneInk-800 focus:outline-none">
-                <option value="all">Todas las acciones</option>
-                <option value="tx">Apuntes y traspasos</option>
-                <option value="salary">Repartos de sueldo</option>
-                <option value="chapter">Capítulos y saldos</option>
-                <option value="workspace">Bloques y años</option>
+                <option value="all" ${auditFilterCategory === 'all' ? 'selected' : ''}>Todas las acciones</option>
+                <option value="tx" ${auditFilterCategory === 'tx' ? 'selected' : ''}>Apuntes y traspasos</option>
+                <option value="salary" ${auditFilterCategory === 'salary' ? 'selected' : ''}>Repartos de sueldo</option>
+                <option value="chapter" ${auditFilterCategory === 'chapter' ? 'selected' : ''}>Capítulos y saldos</option>
+                <option value="workspace" ${auditFilterCategory === 'workspace' ? 'selected' : ''}>Bloques y años</option>
               </select>
             </div>
 
             <div class="grid grid-cols-12 gap-1.5 items-center pt-0.5">
               <div class="col-span-5">
                 <label class="block text-[9px] font-bold uppercase text-stoneInk-400 mb-0.5 pl-1">Desde</label>
-                <input type="date" id="auditDateFromInput"
+                <input type="date" id="auditDateFromInput" value="${esc(auditFilterDateFrom)}"
                   onchange="auditFilterDateFrom = this.value; renderAuditHistoryList();"
                   class="w-full bg-cream-100 border border-cream-300 rounded-xl px-2 py-1.5 text-[11px] font-bold text-stoneInk-800 focus:outline-none" />
               </div>
               <div class="col-span-5">
                 <label class="block text-[9px] font-bold uppercase text-stoneInk-400 mb-0.5 pl-1">Hasta</label>
-                <input type="date" id="auditDateToInput"
+                <input type="date" id="auditDateToInput" value="${esc(auditFilterDateTo)}"
                   onchange="auditFilterDateTo = this.value; renderAuditHistoryList();"
                   class="w-full bg-cream-100 border border-cream-300 rounded-xl px-2 py-1.5 text-[11px] font-bold text-stoneInk-800 focus:outline-none" />
               </div>
@@ -5859,9 +5872,6 @@ ${capCompCardHtml}
       if (countBanner) {
         countBanner.innerHTML = `
           <span>Mostrando <strong>${filtered.length}</strong> de ${logs.length} · Toca un registro para editar</span>
-          <button type="button" onclick="exportAuditHistoryCSV()" class="text-emeraldPro-700 font-extrabold underline shrink-0">
-            Exportar Excel
-          </button>
         `;
       }
 
