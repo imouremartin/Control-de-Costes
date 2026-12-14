@@ -5510,12 +5510,7 @@ ${capCompCardHtml}
             </label>
           </div>
 
-          <div class="pt-2 border-t border-cream-200">
-            <button onclick="restoreExcelDefault()"
-              class="w-full py-2.5 text-xs font-extrabold text-terra-600 hover:bg-terra-50 rounded-xl transition-colors">
-              Restaurar valores de fábrica
-            </button>
-          </div>
+
         </div>
       `);
     }
@@ -6002,13 +5997,7 @@ ${capCompCardHtml}
       reader.readAsText(file);
     }
 
-    function restoreExcelDefault() {
-      state = buildInitialState();
-      saveState();
-      closeModal();
-      renderAll();
-      showToast('Valores de fábrica restaurados');
-    }
+
 
     function triggerDownload(content, filename, mime) {
       const blob = new Blob([content], { type: mime });
