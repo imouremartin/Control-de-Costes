@@ -445,11 +445,14 @@
     // Habilita caché offline persistente para trabajar incluso sin cobertura
     fbDb.enablePersistence({ synchronizeTabs: true }).catch(() => {});
 
+    const AUTH_CACHE_KEY = 'mis_sobres_last_auth_v1';
     let currentAuthUser = null;
     let currentSpaceInfo = null; // { spaceId, label }
+    let isOfflineSessionMode = false;
     let firestoreUnsubscribe = null;
     let isApplyingRemoteSnapshot = false;
     let cloudSaveTimer = null;
+    let currentSyncStatus = 'synced'; // 'synced' | 'saving' | 'offline' | 'pending' | 'error'
 
     function resolveSpaceForEmail(email) {
       const clean = (email || '').trim().toLowerCase();
@@ -462,18 +465,99 @@
         : 'mis_sobres_db_v8';
     }
 
+    function getPendingSyncKey() {
+      return currentSpaceInfo
+        ? `mis_sobres_pending_sync_${currentSpaceInfo.spaceId}`
+        : 'mis_sobres_pending_sync_default';
+    }
+
+    function hasPendingOfflineChanges() {
+      try {
+        return localStorage.getItem(getPendingSyncKey()) === '1';
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function setPendingOfflineChanges(flag) {
+      try {
+        if (flag) {
+          localStorage.setItem(getPendingSyncKey(), '1');
+        } else {
+          localStorage.removeItem(getPendingSyncKey());
+        }
+      } catch (e) {}
+    }
+
+    function saveCachedAuthProfile(user, spaceInfo) {
+      if (!user || !spaceInfo) return;
+      try {
+        localStorage.setItem(AUTH_CACHE_KEY, JSON.stringify({
+          email: (user.email || '').trim().toLowerCase(),
+          displayName: (user.displayName || '').trim(),
+          uid: user.uid || '',
+          spaceId: spaceInfo.spaceId,
+          label: spaceInfo.label,
+          savedAt: new Date().toISOString()
+        }));
+      } catch (e) {}
+    }
+
+    function loadCachedAuthProfile() {
+      try {
+        const raw = localStorage.getItem(AUTH_CACHE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || !parsed.email) return null;
+        const matchedSpace = resolveSpaceForEmail(parsed.email);
+        if (!matchedSpace) return null;
+        return {
+          user: {
+            email: parsed.email,
+            displayName: parsed.displayName || '',
+            uid: parsed.uid || ''
+          },
+          spaceInfo: matchedSpace
+        };
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function clearCachedAuthProfile() {
+      try {
+        localStorage.removeItem(AUTH_CACHE_KEY);
+      } catch (e) {}
+    }
+
     function updateCloudSyncUI(status = 'synced') {
+      currentSyncStatus = status;
       const dot = document.getElementById('cloudSyncDot');
       const dotMob = document.getElementById('cloudSyncDotMobile');
       const badge = document.getElementById('cloudSpaceBadge');
-      if (badge && currentSpaceInfo) {
-        badge.textContent = currentSpaceInfo.label;
+      const pill = document.getElementById('cloudSyncPill');
+
+      let badgeText = currentSpaceInfo ? currentSpaceInfo.label : 'Nube';
+      let titleText = 'Sincronizado en la nube';
+      let colorClass = 'bg-emeraldPro-600';
+
+      if (status === 'saving') {
+        colorClass = 'bg-amber-500 animate-pulse';
+        titleText = 'Guardando en la nube...';
+      } else if (status === 'offline' || status === 'pending') {
+        colorClass = 'bg-amber-500';
+        badgeText = hasPendingOfflineChanges() ? 'Sin red · Pendiente' : 'Sin conexión';
+        titleText = hasPendingOfflineChanges()
+          ? 'Sin conexión: tienes cambios locales pendientes que se subirán solos al volver internet'
+          : 'Sin conexión: trabajando con la copia local guardada en este dispositivo';
+      } else if (status === 'error') {
+        colorClass = 'bg-rose-600';
+        badgeText = 'Pendiente subir';
+        titleText = 'No se pudo subir aún; se reintentará automáticamente al haber conexión';
       }
-      const colorClass = status === 'saving'
-        ? 'bg-amber-500 animate-pulse'
-        : status === 'error'
-          ? 'bg-rose-600'
-          : 'bg-emeraldPro-600';
+
+      if (badge) badge.textContent = badgeText;
+      if (pill) pill.title = titleText;
       if (dot) dot.className = `w-2 h-2 rounded-full ${colorClass}`;
       if (dotMob) dotMob.className = `sm:hidden absolute top-1.5 right-1.5 w-2 h-2 rounded-full ${colorClass}`;
     }
@@ -649,13 +733,17 @@
         activeCategory: 'personal',
         activeBookId: personalBooks[0]?.id || 'personal_2026',
         books: [...personalBooks, ...hogarBooks],
-        auditLog: []
+        auditLog: [],
+        deletedTxIds: []
       };
     }
 
     function ensureWorkspacesIntegrity(st) {
       if (!Array.isArray(st.auditLog)) {
         st.auditLog = [];
+      }
+      if (!Array.isArray(st.deletedTxIds)) {
+        st.deletedTxIds = [];
       }
       if (!Array.isArray(st.workspaces) || st.workspaces.length === 0) {
         st.workspaces = DEFAULT_WORKSPACES.map(w => ({ ...w, groups: [] }));
@@ -753,6 +841,11 @@
       }
 
       if (pushToCloud && !isApplyingRemoteSnapshot && currentAuthUser && currentSpaceInfo) {
+        setPendingOfflineChanges(true);
+        if (!navigator.onLine || isOfflineSessionMode) {
+          updateCloudSyncUI('offline');
+          return;
+        }
         scheduleCloudSync(target);
       }
     }
@@ -765,20 +858,173 @@
       }, 350);
     }
 
-    async function pushStateToFirestore(targetState) {
-      if (!currentAuthUser || !currentSpaceInfo) return;
+    /**
+     * Fusión inteligente entre el estado remoto (Firestore) y el estado local (cambios hechos sin conexión).
+     * Combina bloques, años, capítulos, apuntes (por `id`, respetando borrados explícitos) y el historial de auditoría
+     * para que si dos personas apuntan cosas a la vez o en modo avión, se conserven TODOS los movimientos de ambos.
+     */
+    function mergeRemoteAndLocalStates(remoteRaw, localRaw) {
+      const remote = ensureWorkspacesIntegrity(JSON.parse(JSON.stringify(remoteRaw)));
+      const local = ensureWorkspacesIntegrity(JSON.parse(JSON.stringify(localRaw)));
+
+      // 1. Unir lista de IDs de apuntes eliminados explícitamente
+      const deletedSet = new Set([
+        ...(remote.deletedTxIds || []),
+        ...(local.deletedTxIds || [])
+      ]);
+
+      // 2. Unir workspaces (bloques) y sus grupos
+      const wsMap = new Map();
+      (remote.workspaces || []).forEach(w => wsMap.set(w.id, { ...w }));
+      (local.workspaces || []).forEach(w => {
+        if (!wsMap.has(w.id)) {
+          wsMap.set(w.id, { ...w });
+        } else {
+          const prev = wsMap.get(w.id);
+          const mergedGroups = Array.from(new Set([...(prev.groups || []), ...(w.groups || [])]))
+            .sort((a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }));
+          wsMap.set(w.id, { ...prev, ...w, groups: mergedGroups });
+        }
+      });
+
+      // 3. Unir libros (por category + year o id)
+      const bookKey = (b) => `${b.category}__${b.year}`;
+      const booksMap = new Map();
+      (remote.books || []).forEach(b => booksMap.set(bookKey(b), JSON.parse(JSON.stringify(b))));
+
+      (local.books || []).forEach(locBook => {
+        const k = bookKey(locBook);
+        if (!booksMap.has(k)) {
+          const cleanTxs = (locBook.transactions || []).filter(t => !deletedSet.has(t.id));
+          booksMap.set(k, { ...locBook, transactions: cleanTxs });
+          return;
+        }
+
+        const remBook = booksMap.get(k);
+
+        // 3a. Unir capítulos (por id o por nombre normalizado si se crearon en paralelo)
+        const chById = new Map();
+        const chNameToId = new Map();
+        (remBook.chapters || []).forEach(c => {
+          chById.set(c.id, { ...c });
+          chNameToId.set((c.name || '').trim().toLowerCase(), c.id);
+        });
+
+        const localChIdRemap = new Map();
+        (locBook.chapters || []).forEach(c => {
+          const normName = (c.name || '').trim().toLowerCase();
+          if (chById.has(c.id)) {
+            chById.set(c.id, { ...chById.get(c.id), ...c });
+          } else if (normName && chNameToId.has(normName)) {
+            const targetId = chNameToId.get(normName);
+            localChIdRemap.set(c.id, targetId);
+          } else {
+            chById.set(c.id, { ...c });
+            if (normName) chNameToId.set(normName, c.id);
+          }
+        });
+
+        // 3b. Unir transacciones (por `id`, conservando las de ambos dispositivos y resolviendo ediciones por fecha más reciente)
+        const txMap = new Map();
+        (remBook.transactions || []).forEach(t => {
+          if (!deletedSet.has(t.id)) {
+            txMap.set(t.id, { ...t });
+          }
+        });
+
+        (locBook.transactions || []).forEach(t => {
+          if (deletedSet.has(t.id)) return;
+          const mappedChId = localChIdRemap.get(t.chapterId) || t.chapterId;
+          const locTx = { ...t, chapterId: mappedChId };
+
+          if (!txMap.has(locTx.id)) {
+            txMap.set(locTx.id, locTx);
+          } else {
+            const remTx = txMap.get(locTx.id);
+            const remTs = remTx.updatedAtClient || '';
+            const locTs = locTx.updatedAtClient || '';
+            if (locTs >= remTs) {
+              txMap.set(locTx.id, locTx);
+            }
+          }
+        });
+
+        remBook.chapters = Array.from(chById.values());
+        remBook.transactions = Array.from(txMap.values());
+      });
+
+      // 4. Unir historial de auditoría (`auditLog`) por `id` ordenado del más reciente al más antiguo
+      const auditMap = new Map();
+      (remote.auditLog || []).forEach(a => { if (a && a.id) auditMap.set(a.id, a); });
+      (local.auditLog || []).forEach(a => { if (a && a.id) auditMap.set(a.id, a); });
+      const mergedAudit = Array.from(auditMap.values())
+        .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''))
+        .slice(0, MAX_AUDIT_ENTRIES);
+
+      const merged = ensureWorkspacesIntegrity({
+        workspaces: Array.from(wsMap.values()),
+        activeCategory: local.activeCategory || remote.activeCategory,
+        activeBookId: local.activeBookId || remote.activeBookId,
+        books: Array.from(booksMap.values()),
+        auditLog: mergedAudit,
+        deletedTxIds: Array.from(deletedSet).slice(-500)
+      });
+
+      return merged;
+    }
+
+    async function pushStateToFirestore(targetState, silentOnOffline = true, mergeWithServerFirst = false) {
+      if (!currentAuthUser || !currentSpaceInfo) return false;
+      if (!navigator.onLine) {
+        setPendingOfflineChanges(true);
+        updateCloudSyncUI('offline');
+        if (!silentOnOffline) {
+          showToast('Sin cobertura: guardado en el móvil, se subirá al volver internet');
+        }
+        return false;
+      }
+
       try {
-        const payload = JSON.parse(JSON.stringify(targetState));
-        await fbDb.collection('workspaces_data').doc(currentSpaceInfo.spaceId).set({
-          appData: payload,
+        updateCloudSyncUI('saving');
+        const docRef = fbDb.collection('workspaces_data').doc(currentSpaceInfo.spaceId);
+        let stateToUpload = JSON.parse(JSON.stringify(targetState));
+
+        // Si venimos de estar sin cobertura (o en espacios compartidos), descargamos la última versión real del servidor
+        // y fusionamos ambos estados antes de escribir para que nunca se pisen los apuntes de dos personas.
+        if (mergeWithServerFirst || hasPendingOfflineChanges()) {
+          try {
+            const serverSnap = await docRef.get({ source: 'server' });
+            if (serverSnap.exists && serverSnap.data() && serverSnap.data().appData) {
+              const merged = mergeRemoteAndLocalStates(serverSnap.data().appData, stateToUpload);
+              stateToUpload = merged;
+
+              isApplyingRemoteSnapshot = true;
+              state = merged;
+              saveState(state, false);
+              isApplyingRemoteSnapshot = false;
+              renderAll();
+            }
+          } catch (fetchErr) {
+            console.warn('No se pudo leer versión del servidor antes de fusionar, subiendo copia local:', fetchErr);
+          }
+        }
+
+        await docRef.set({
+          appData: stateToUpload,
           updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
           updatedBy: currentAuthUser.email || ''
         });
+        setPendingOfflineChanges(false);
         updateCloudSyncUI('synced');
+        return true;
       } catch (err) {
         console.error('Error sincronizando con Firestore:', err);
-        updateCloudSyncUI('error');
-        showToast('Error al guardar en la nube. Revisa tu conexión.', 'error');
+        setPendingOfflineChanges(true);
+        updateCloudSyncUI(!navigator.onLine ? 'offline' : 'error');
+        if (!silentOnOffline) {
+          showToast('Sin conexión: cambios guardados localmente en el móvil');
+        }
+        return false;
       }
     }
 
@@ -3293,8 +3539,10 @@ ${capCompCardHtml}
       const ws = getWorkspaceInfo(book.category);
       let removedTxs = [];
 
+      if (!Array.isArray(state.deletedTxIds)) state.deletedTxIds = [];
       if (editBatchId) {
         removedTxs = book.transactions.filter(t => t.splitBatchId === editBatchId);
+        removedTxs.forEach(t => { if (!state.deletedTxIds.includes(t.id)) state.deletedTxIds.push(t.id); });
         book.transactions = book.transactions.filter(t => t.splitBatchId !== editBatchId);
       } else if (editMonthIdx !== null) {
         removedTxs = book.transactions.filter(t =>
@@ -3302,12 +3550,14 @@ ${capCompCardHtml}
           getTxMonth(t) === Number(editMonthIdx) &&
           (!editDateStr || t.date === editDateStr)
         );
+        removedTxs.forEach(t => { if (!state.deletedTxIds.includes(t.id)) state.deletedTxIds.push(t.id); });
         book.transactions = book.transactions.filter(t =>
           !(t.source === 'salary' &&
             getTxMonth(t) === Number(editMonthIdx) &&
             (!editDateStr || t.date === editDateStr))
         );
       }
+      if (state.deletedTxIds.length > 500) state.deletedTxIds = state.deletedTxIds.slice(-500);
 
       const removedSum = removedTxs.reduce((s, t) => s + (Number(t.amount) || 0), 0);
       const mLabel = editMonthIdx !== null ? MONTHS_FULL[Number(editMonthIdx)] : '';
@@ -3723,7 +3973,8 @@ ${capCompCardHtml}
           concept,
           note,
           date,
-          month: monthIdx
+          month: monthIdx,
+          updatedAtClient: new Date().toISOString()
         });
       }
 
@@ -3799,11 +4050,17 @@ ${capCompCardHtml}
           `${ws.name} · ${book.year}`
         );
       }
+      if (!Array.isArray(state.deletedTxIds)) state.deletedTxIds = [];
       if (target && target.transferId) {
+        book.transactions
+          .filter(t => t.transferId === target.transferId)
+          .forEach(t => { if (!state.deletedTxIds.includes(t.id)) state.deletedTxIds.push(t.id); });
         book.transactions = book.transactions.filter(t => t.transferId !== target.transferId);
       } else {
+        if (txId && !state.deletedTxIds.includes(txId)) state.deletedTxIds.push(txId);
         book.transactions = book.transactions.filter(t => t.id !== txId);
       }
+      if (state.deletedTxIds.length > 500) state.deletedTxIds = state.deletedTxIds.slice(-500);
       saveState();
       closeModal();
       renderAll();
@@ -5443,10 +5700,22 @@ ${capCompCardHtml}
                 </span>
                 <p class="text-xs font-extrabold text-white truncate mt-0.5">${esc(userEmail)}</p>
               </div>
-              <span class="inline-flex items-center gap-1.5 bg-emeraldPro-700/60 border border-emerald-400/30 px-2.5 py-1 rounded-xl text-[10px] font-extrabold text-emerald-300 shrink-0">
-                <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                Sincronizado
-              </span>
+              ${(!navigator.onLine || isOfflineSessionMode) ? `
+                <span class="inline-flex items-center gap-1.5 bg-amber-600/40 border border-amber-400/40 px-2.5 py-1 rounded-xl text-[10px] font-extrabold text-amber-200 shrink-0">
+                  <span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
+                  ${hasPendingOfflineChanges() ? 'Sin red · Pendiente subir' : 'Modo sin conexión'}
+                </span>
+              ` : hasPendingOfflineChanges() ? `
+                <span class="inline-flex items-center gap-1.5 bg-amber-600/40 border border-amber-400/40 px-2.5 py-1 rounded-xl text-[10px] font-extrabold text-amber-200 shrink-0">
+                  <span class="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse"></span>
+                  Subiendo cambios...
+                </span>
+              ` : `
+                <span class="inline-flex items-center gap-1.5 bg-emeraldPro-700/60 border border-emerald-400/30 px-2.5 py-1 rounded-xl text-[10px] font-extrabold text-emerald-300 shrink-0">
+                  <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                  Sincronizado
+                </span>
+              `}
             </div>
 
             <div class="grid grid-cols-2 gap-2 pt-1">
@@ -6056,14 +6325,21 @@ ${capCompCardHtml}
         firestoreUnsubscribe();
         firestoreUnsubscribe = null;
       }
-      closeModal();
-      fbAuth.signOut();
+      clearCachedAuthProfile();
+      isOfflineSessionMode = false;
+      currentAuthUser = null;
+      currentSpaceInfo = null;
+      closeModal(true);
+      fbAuth.signOut().catch(() => {});
+      showAuthGateState('login');
     }
 
     async function forceSyncNow() {
       if (!currentAuthUser || !currentSpaceInfo) return;
-      await pushStateToFirestore(state);
-      showToast('Datos sincronizados en la nube');
+      const ok = await pushStateToFirestore(state, false);
+      if (ok) {
+        showToast('Datos sincronizados en la nube');
+      }
     }
 
     function showAuthGateState(mode, extraEmail = '') {
@@ -6098,17 +6374,70 @@ ${capCompCardHtml}
       );
     }
 
+    function enterOfflineWorkspaceWithCachedSession(cachedSession, notifyUser = false) {
+      currentAuthUser = cachedSession.user;
+      currentSpaceInfo = cachedSession.spaceInfo;
+      isOfflineSessionMode = true;
+
+      const localData = loadState();
+      state = ensureWorkspacesIntegrity(localData);
+      updateCloudSyncUI('offline');
+      showAuthGateState('app');
+      renderAll();
+
+      if (notifyUser) {
+        showToast('Sin internet: trabajando con tus datos locales');
+      }
+    }
+
+    async function flushPendingOfflineSyncIfNeeded() {
+      if (!currentAuthUser || !currentSpaceInfo || !navigator.onLine) return false;
+      if (!hasPendingOfflineChanges()) return false;
+
+      const localLatest = ensureWorkspacesIntegrity(loadState());
+      state = localLatest;
+      const pushed = await pushStateToFirestore(state, true, true);
+      if (pushed) {
+        showToast('Conexión recuperada: cambios fusionados y subidos a la nube');
+      }
+      return pushed;
+    }
+
     function startFirestoreSyncForSpace(spaceInfo) {
       if (firestoreUnsubscribe) {
         firestoreUnsubscribe();
         firestoreUnsubscribe = null;
       }
 
+      // 1. Carga inmediata desde el almacenamiento local del dispositivo para que no haya espera ni pantalla vacía
+      const immediateLocal = loadState();
+      if (hasMeaningfulData(immediateLocal)) {
+        state = ensureWorkspacesIntegrity(immediateLocal);
+        showAuthGateState('app');
+        renderAll();
+      }
+
       const docRef = fbDb.collection('workspaces_data').doc(spaceInfo.spaceId);
       let isFirstSnapshot = true;
 
-      firestoreUnsubscribe = docRef.onSnapshot(async (snap) => {
+      firestoreUnsubscribe = docRef.onSnapshot({ includeMetadataChanges: true }, async (snap) => {
+        // Si había cambios hechos sin conexión en este dispositivo, los subimos PRIMERO antes de aceptar datos antiguos del servidor
+        if (hasPendingOfflineChanges() && navigator.onLine && !snap.metadata.fromCache) {
+          await flushPendingOfflineSyncIfNeeded();
+          return;
+        }
+
         if (snap.exists && snap.data() && snap.data().appData) {
+          // Si estamos sin red y el snapshot viene de caché vacía/antigua pero ya tenemos datos locales, priorizamos localStorage
+          if (!navigator.onLine && hasMeaningfulData(loadState())) {
+            state = ensureWorkspacesIntegrity(loadState());
+            updateCloudSyncUI('offline');
+            showAuthGateState('app');
+            renderAll();
+            isFirstSnapshot = false;
+            return;
+          }
+
           const remoteData = ensureWorkspacesIntegrity(snap.data().appData);
           const prevActiveBookId = state.activeBookId;
           const prevActiveCategory = state.activeCategory;
@@ -6128,13 +6457,12 @@ ${capCompCardHtml}
 
           saveState(state, false);
           isApplyingRemoteSnapshot = false;
-          updateCloudSyncUI('synced');
+          updateCloudSyncUI(!navigator.onLine ? 'offline' : (snap.metadata.fromCache ? 'offline' : 'synced'));
           showAuthGateState('app');
           renderAll();
           isFirstSnapshot = false;
         } else {
-          // El documento aún no existe en la nube:
-          // Comprobamos si este dispositivo ya tenía datos locales (del almacenamiento anterior o del espacio) para subirlos automáticamente
+          // El documento aún no existe en la nube (o estamos offline sin caché de Firestore):
           let seedState = loadState();
           if (!hasMeaningfulData(seedState) && spaceInfo.spaceId === 'tu_espacio') {
             try {
@@ -6152,27 +6480,90 @@ ${capCompCardHtml}
           saveState(state, false);
           showAuthGateState('app');
           renderAll();
-          await pushStateToFirestore(state);
-          if (hasMeaningfulData(state)) {
-            showToast('Tus datos locales se han subido a tu nube');
+
+          if (navigator.onLine) {
+            await pushStateToFirestore(state, true);
+            if (hasMeaningfulData(state)) {
+              showToast('Tus datos locales se han subido a tu nube');
+            }
+          } else {
+            updateCloudSyncUI('offline');
           }
           isFirstSnapshot = false;
         }
       }, (error) => {
         console.error('Error en listener de Firestore:', error);
-        updateCloudSyncUI('error');
-        showToast('Error de permisos o conexión con la nube', 'error');
+        if (!navigator.onLine) {
+          updateCloudSyncUI('offline');
+          showAuthGateState('app');
+          renderAll();
+        } else {
+          updateCloudSyncUI('error');
+          showToast('Error de permisos o conexión con la nube', 'error');
+        }
       });
     }
+
+    window.addEventListener('online', async () => {
+      if (!currentAuthUser || !currentSpaceInfo) return;
+      isOfflineSessionMode = false;
+      const hadPending = hasPendingOfflineChanges();
+      if (hadPending) {
+        await flushPendingOfflineSyncIfNeeded();
+      } else {
+        updateCloudSyncUI('synced');
+        showToast('Conexión a internet restaurada');
+      }
+      // Si estábamos en modo sesión offline sin listener activo, arrancamos la sincronización con Firestore
+      if (!firestoreUnsubscribe) {
+        startFirestoreSyncForSpace(currentSpaceInfo);
+      }
+    });
+
+    window.addEventListener('offline', () => {
+      if (currentAuthUser && currentSpaceInfo) {
+        updateCloudSyncUI('offline');
+        showToast('Sin conexión: puedes seguir usando la app en modo local');
+      }
+    });
 
     window.addEventListener('DOMContentLoaded', () => {
       initChronoListeners();
       showAuthGateState('loading');
 
-      fbAuth.onAuthStateChanged((user) => {
+      const cachedSession = loadCachedAuthProfile();
+      let authResolved = false;
+
+      // Si no hay internet al abrir la app (o tarda más de 2,5 s en responder Firebase Auth) y ya había una cuenta guardada,
+      // entramos inmediatamente en modo offline con sus datos locales como hace Google Drive.
+      if (cachedSession && !navigator.onLine) {
+        authResolved = true;
+        enterOfflineWorkspaceWithCachedSession(cachedSession, true);
+      }
+
+      const offlineFallbackTimer = setTimeout(() => {
+        if (!authResolved && cachedSession) {
+          authResolved = true;
+          enterOfflineWorkspaceWithCachedSession(cachedSession, !navigator.onLine);
+        }
+      }, 2500);
+
+      fbAuth.onAuthStateChanged(async (user) => {
+        clearTimeout(offlineFallbackTimer);
+
         if (!user) {
+          // Si Firebase devuelve null porque no hay internet pero tenemos sesión recordada, mantenemos el acceso offline
+          if (!navigator.onLine && cachedSession) {
+            authResolved = true;
+            enterOfflineWorkspaceWithCachedSession(cachedSession, false);
+            return;
+          }
+
+          authResolved = true;
+          isOfflineSessionMode = false;
           currentAuthUser = null;
           currentSpaceInfo = null;
+          clearCachedAuthProfile();
           if (firestoreUnsubscribe) {
             firestoreUnsubscribe();
             firestoreUnsubscribe = null;
@@ -6183,15 +6574,28 @@ ${capCompCardHtml}
 
         const matchedSpace = resolveSpaceForEmail(user.email);
         if (!matchedSpace) {
+          authResolved = true;
+          isOfflineSessionMode = false;
           currentAuthUser = user;
           currentSpaceInfo = null;
+          clearCachedAuthProfile();
           showAuthGateState('unauthorized', user.email || '');
           return;
         }
 
+        authResolved = true;
+        isOfflineSessionMode = !navigator.onLine;
         currentAuthUser = user;
         currentSpaceInfo = matchedSpace;
-        updateCloudSyncUI('saving');
+        saveCachedAuthProfile(user, matchedSpace);
+
+        // Si había cambios hechos sin conexión antes de reconectar Auth, los subimos primero
+        if (hasPendingOfflineChanges() && navigator.onLine) {
+          await flushPendingOfflineSyncIfNeeded();
+        } else {
+          updateCloudSyncUI(navigator.onLine ? 'saving' : 'offline');
+        }
+
         startFirestoreSyncForSpace(matchedSpace);
       });
     });
