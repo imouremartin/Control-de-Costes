@@ -697,6 +697,10 @@
       return m >= CURRENT_REAL_MONTH;
     }
 
+    function isActualCurrentMonth(bookYear, monthIdx) {
+      return Number(bookYear) === CURRENT_REAL_YEAR && Number(monthIdx) === CURRENT_REAL_MONTH;
+    }
+
     /**
      * Comprueba si un capítulo tiene al menos un movimiento (apunte o saldo inicial != 0)
      */
@@ -761,6 +765,7 @@
 
     function analyzeBook(book, targetMonth = selectedMonth) {
       const sortedRawChapters = getSortedChapters(book.chapters);
+      const todayISO = getTodayISO();
 
       const chapters = sortedRawChapters.map(ch => {
         const txs = book.transactions.filter(t => t.chapterId === ch.id);
@@ -768,6 +773,8 @@
           income: 0,
           salaryIncome: 0,
           expense: 0,
+          incomeUpToToday: 0,
+          expenseUpToToday: 0,
           incomeTxs: [],
           expenseTxs: []
         }));
@@ -778,9 +785,13 @@
         txs.forEach(t => {
           const m = getTxMonth(t);
           const amt = Number(t.amount) || 0;
+          const isFutureInMonth = Boolean(t.date && t.date > todayISO);
           if (t.type === 'income') {
             totalIncome += amt;
             byMonth[m].income += amt;
+            if (!isFutureInMonth) {
+              byMonth[m].incomeUpToToday += amt;
+            }
             if (t.source === 'salary') {
               byMonth[m].salaryIncome += amt;
             }
@@ -788,6 +799,9 @@
           } else {
             totalExpense += amt;
             byMonth[m].expense += amt;
+            if (!isFutureInMonth) {
+              byMonth[m].expenseUpToToday += amt;
+            }
             byMonth[m].expenseTxs.push(t);
           }
         });
@@ -803,7 +817,10 @@
         const monthSalaryIncome = byMonth[targetMonth].salaryIncome;
         const monthExpense = byMonth[targetMonth].expense;
 
+        // Saldo disponible = cierre previsto del mes (incluye todos los ingresos y gastos futuros ya registrados)
         const balanceAtMonthEnd = Number((monthStartBalance + monthIncome - monthExpense).toFixed(2));
+        // Saldo actual = saldo a fecha de hoy (solo movimientos hasta hoy inclusive)
+        const monthCurrentBalance = Number((monthStartBalance + byMonth[targetMonth].incomeUpToToday - byMonth[targetMonth].expenseUpToToday).toFixed(2));
         const annualEndBalance = Number((initBal + totalIncome - totalExpense).toFixed(2));
 
         return {
@@ -820,6 +837,7 @@
           monthSalaryIncome: Number(monthSalaryIncome.toFixed(2)),
           monthExpense: Number(monthExpense.toFixed(2)),
           balanceAtMonthEnd,
+          monthCurrentBalance,
           annualEndBalance,
           byMonth
         };
@@ -830,6 +848,7 @@
         totalIncome: chapters.reduce((s, c) => s + c.totalIncome, 0),
         totalExpense: chapters.reduce((s, c) => s + c.totalExpense, 0),
         totalAtMonthEnd: chapters.reduce((s, c) => s + c.balanceAtMonthEnd, 0),
+        totalCurrentBalance: chapters.reduce((s, c) => s + c.monthCurrentBalance, 0),
         totalAnnualEnd: chapters.reduce((s, c) => s + c.annualEndBalance, 0),
         monthIncomeTotal: chapters.reduce((s, c) => s + c.monthIncome, 0),
         monthExpenseTotal: chapters.reduce((s, c) => s + c.monthExpense, 0),
@@ -999,8 +1018,9 @@
       });
     }
 
-    function renderSingleChapterCard(ch, monthShort, cardKpiLabel) {
+    function renderSingleChapterCard(ch, monthShort, cardKpiLabel, showCurrentBal = false) {
       const isNeg = ch.balanceAtMonthEnd < -0.005;
+      const isCurrNeg = ch.monthCurrentBalance < -0.005;
       const isClosed = ch.closed;
       const groupName = ch.groupName && ch.groupName.trim() ? ch.groupName.trim() : '';
 
@@ -1040,11 +1060,16 @@
 
             <div class="text-right shrink-0">
               <span class="text-[10px] font-bold uppercase tracking-wider text-stoneInk-400 block whitespace-nowrap">${cardKpiLabel}</span>
-              <span class="font-mono text-xl font-extrabold tabular-nums whitespace-nowrap ${
+              <span class="font-mono text-xl font-extrabold tabular-nums whitespace-nowrap block leading-tight ${
                 isClosed ? 'text-stoneInk-500' : (isNeg ? 'text-terra-600' : 'text-emeraldPro-700')
               }">
                 ${fmtEur(ch.balanceAtMonthEnd)}
               </span>
+              ${showCurrentBal ? `
+                <span class="text-[10px] font-semibold text-stoneInk-500 block whitespace-nowrap mt-0.5">
+                  Actual: <strong class="font-mono tabular-nums ${isClosed ? 'text-stoneInk-500' : (isCurrNeg ? 'text-terra-600' : 'text-stoneInk-800')}">${fmtEur(ch.monthCurrentBalance)}</strong>
+                </span>
+              ` : ''}
             </div>
           </div>
 
@@ -1079,6 +1104,7 @@
       const monthName = MONTHS_FULL[selectedMonth];
       const monthShort = MONTHS_SHORT[selectedMonth];
       const isAvailableLabel = isCurrentOrFutureMonth(book.year, selectedMonth);
+      const isThisRealMonth = isActualCurrentMonth(book.year, selectedMonth);
 
       const mainKpiLabel = isAvailableLabel
         ? 'Saldo disponible'
@@ -1131,6 +1157,7 @@
           const incSum = g.chapters.reduce((s, c) => s + c.monthIncome, 0);
           const expSum = g.chapters.reduce((s, c) => s + c.monthExpense, 0);
           const endSum = g.chapters.reduce((s, c) => s + c.balanceAtMonthEnd, 0);
+          const currSum = g.chapters.reduce((s, c) => s + c.monthCurrentBalance, 0);
           const quotaSum = g.chapters.filter(c => !c.closed).reduce((s, c) => s + c.quota, 0);
           return {
             ...g,
@@ -1138,6 +1165,7 @@
             incSum: Number(incSum.toFixed(2)),
             expSum: Number(expSum.toFixed(2)),
             endSum: Number(endSum.toFixed(2)),
+            currSum: Number(currSum.toFixed(2)),
             quotaSum: Number(quotaSum.toFixed(2))
           };
         });
@@ -1160,6 +1188,7 @@
           <div class="space-y-4">
             ${groupsArr.map(grp => {
               const isNeg = grp.endSum < -0.005;
+              const isCurrNeg = grp.currSum < -0.005;
               return `
                 <div class="bg-cream-200/55 border border-cream-300 rounded-3xl p-3 space-y-2.5">
                   <div class="bg-white border border-cream-300 rounded-2xl p-3.5 shadow-sm">
@@ -1180,9 +1209,14 @@
 
                       <div class="text-right shrink-0">
                         <span class="text-[10px] font-bold uppercase tracking-wider text-stoneInk-400 block whitespace-nowrap">${cardKpiLabel}</span>
-                        <span class="font-mono text-lg sm:text-xl font-extrabold tabular-nums whitespace-nowrap ${isNeg ? 'text-terra-600' : 'text-emeraldPro-700'}">
+                        <span class="font-mono text-lg sm:text-xl font-extrabold tabular-nums whitespace-nowrap block leading-tight ${isNeg ? 'text-terra-600' : 'text-emeraldPro-700'}">
                           ${fmtEur(grp.endSum)}
                         </span>
+                        ${isThisRealMonth ? `
+                          <span class="text-[10px] font-semibold text-stoneInk-500 block whitespace-nowrap mt-0.5">
+                            Actual: <strong class="font-mono tabular-nums ${isCurrNeg ? 'text-terra-600' : 'text-stoneInk-800'}">${fmtEur(grp.currSum)}</strong>
+                          </span>
+                        ` : ''}
                       </div>
                     </div>
 
@@ -1209,7 +1243,7 @@
                   </div>
 
                   <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pl-1.5 border-l-2 border-emeraldPro-700/25">
-                    ${grp.chapters.map(ch => renderSingleChapterCard(ch, monthShort, cardKpiLabel)).join('')}
+                    ${grp.chapters.map(ch => renderSingleChapterCard(ch, monthShort, cardKpiLabel, isThisRealMonth)).join('')}
                   </div>
                 </div>
               `;
@@ -1219,7 +1253,7 @@
       } else {
         contentHtml = `
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            ${visibleChapters.map(ch => renderSingleChapterCard(ch, monthShort, cardKpiLabel)).join('')}
+            ${visibleChapters.map(ch => renderSingleChapterCard(ch, monthShort, cardKpiLabel, isThisRealMonth)).join('')}
           </div>
         `;
       }
@@ -1263,11 +1297,21 @@
               <span class="text-[10px] sm:text-[11px] uppercase tracking-wider text-stoneInk-400 font-semibold block whitespace-nowrap truncate">
                 ${mainKpiLabel}
               </span>
-              <span class="font-mono text-xl sm:text-3xl font-extrabold tabular-nums whitespace-nowrap mt-0.5 block ${
+              <span class="font-mono text-xl sm:text-3xl font-extrabold tabular-nums whitespace-nowrap mt-0.5 block leading-tight ${
                 summary.totalAtMonthEnd < -0.005 ? 'text-rose-400' : 'text-white'
               }">
                 ${fmtEur(summary.totalAtMonthEnd)}
               </span>
+              ${isThisRealMonth ? `
+                <div class="mt-1.5 flex items-center gap-1.5 text-[11px] sm:text-xs whitespace-nowrap">
+                  <span class="text-stoneInk-400 font-semibold">Saldo actual:</span>
+                  <span class="font-mono font-bold tabular-nums ${
+                    summary.totalCurrentBalance < -0.005 ? 'text-rose-300' : 'text-cream-200'
+                  }">
+                    ${fmtEur(summary.totalCurrentBalance)}
+                  </span>
+                </div>
+              ` : ''}
             </div>
 
             <div class="flex gap-2.5 sm:gap-3 text-right font-mono tabular-nums shrink-0">
@@ -2254,7 +2298,7 @@
         ? `${annualYearsLabels[0]}–${annualYearsLabels[annualYearsLabels.length - 1]}`
         : `${annualYearsLabels[0] || book.year}`;
 
-// --- DATOS GRÁFICO EXTRA: COMPARATIVA POR CAPÍTULOS O POR CATEGORÍAS (AÑO / MES, ORDENACIÓN Y FILTRO) ---
+      // --- DATOS GRÁFICO EXTRA: COMPARATIVA POR CAPÍTULOS O POR CATEGORÍAS (AÑO / MES, ORDENACIÓN Y FILTRO) ---
       if (chartCapCompCategoryFilter !== 'all') {
         const validKeys = new Set(activeBookGroups.map(g => g.toLowerCase()));
         if (hasUncategorizedInActive) validKeys.add('sin categoría');
@@ -2563,7 +2607,6 @@
         </div>
       `;
 
-
       document.getElementById('view-charts').innerHTML = `
         <!-- 4 KPIs Resumen del Año -->
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
@@ -2701,7 +2744,7 @@
           ${inspectedYearBannerHtml}
         </div>
 
-${capCompCardHtml}
+        ${capCompCardHtml}
 
         <!-- Gráfico 3: Distribución (por Capítulos o por Categorías) -->
         <div class="bg-white border border-cream-300 rounded-2xl p-4 shadow-sm space-y-3">
@@ -3062,11 +3105,17 @@ ${capCompCardHtml}
       const buildChapterOptions = (selectedId) => {
         const list = existing ? chapters : activeChapters;
         return `<option value="">— Selecciona un capítulo —</option>` +
-          list.map(c => `
-            <option value="${c.id}" ${c.id === selectedId ? 'selected' : ''}>
-              ${esc(c.name)} (Disp: ${fmtEur(c.annualEndBalance)})
-            </option>
-          `).join('');
+          list.map(c => {
+            const diffFuture = Math.abs(c.balanceAtMonthEnd - c.monthCurrentBalance) >= 0.005;
+            const extraInfo = isActualCurrentMonth(book.year, selectedMonth) && diffFuture
+              ? `Disp: ${fmtEur(c.balanceAtMonthEnd)} · Act: ${fmtEur(c.monthCurrentBalance)}`
+              : `Disp: ${fmtEur(c.annualEndBalance)}`;
+            return `
+              <option value="${c.id}" ${c.id === selectedId ? 'selected' : ''}>
+                ${esc(c.name)} (${extraInfo})
+              </option>
+            `;
+          }).join('');
       };
 
       openModal(`
@@ -5090,3 +5139,4 @@ ${capCompCardHtml}
   </script>
 </body>
 </html>
+```[cite: 10]
