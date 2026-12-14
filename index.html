@@ -3037,30 +3037,53 @@ ${capCompCardHtml}
       document.getElementById('modalOverlay').classList.add('hidden');
     }
 
-    // --- A. MODAL REPARTIR SUELDO ---
-    function openSalarySplitModal() {
+    // --- A. MODAL REPARTIR SUELDO (CREAR, EDITAR O ELIMINAR REPARTO) ---
+    function openSalarySplitModal(editBatchId = null, editMonthIdx = null, editDateStr = null) {
       const book = getActiveBook();
       const activeChapters = getSortedChapters(book.chapters).filter(c => !c.closed);
 
-      if (activeChapters.length === 0) {
+      if (activeChapters.length === 0 && !editBatchId && editMonthIdx === null) {
         showToast('No hay capítulos activos para repartir', 'error');
         return;
       }
 
-      const defaultDate = getTodayISO();
+      // Buscar apuntes existentes si venimos de editar un reparto del historial
+      let existingBatchTxs = [];
+      if (editBatchId) {
+        existingBatchTxs = book.transactions.filter(t => t.splitBatchId === editBatchId);
+      }
+      if (existingBatchTxs.length === 0 && editMonthIdx !== null) {
+        existingBatchTxs = book.transactions.filter(t =>
+          t.source === 'salary' &&
+          getTxMonth(t) === Number(editMonthIdx) &&
+          (!editDateStr || t.date === editDateStr)
+        );
+      }
+
+      const isEditingBatch = existingBatchTxs.length > 0;
+      const targetMonth = isEditingBatch
+        ? getTxMonth(existingBatchTxs[0])
+        : (editMonthIdx !== null ? Number(editMonthIdx) : selectedMonth);
+      const defaultDate = isEditingBatch
+        ? (existingBatchTxs[0].date || getTodayISO())
+        : (editDateStr || getTodayISO());
+
+      const safeBatchParam = editBatchId ? `'${esc(editBatchId)}'` : 'null';
+      const safeMonthParam = editMonthIdx !== null ? Number(editMonthIdx) : 'null';
+      const safeDateParam = editDateStr ? `'${esc(editDateStr)}'` : 'null';
 
       openModal(`
         <div class="px-5 pt-4 pb-3 border-b border-cream-200 flex items-center justify-between bg-white">
           <div>
-            <h3 class="font-extrabold text-base text-stoneInk-900">Repartir Sueldo</h3>
-            <p class="text-[11px] text-stoneInk-500">Compatible con varias nóminas en el mismo mes</p>
+            <h3 class="font-extrabold text-base text-stoneInk-900">${isEditingBatch ? 'Editar Reparto de Sueldo' : 'Repartir Sueldo'}</h3>
+            <p class="text-[11px] text-stoneInk-500">${isEditingBatch ? 'Modifica los importes o elimina este reparto completo' : 'Compatible con varias nóminas en el mismo mes'}</p>
           </div>
           <button onclick="closeModal()" class="w-8 h-8 rounded-full bg-cream-200 flex items-center justify-center text-stoneInk-700">
             <i class="ph-bold ph-x"></i>
           </button>
         </div>
 
-        <form onsubmit="submitSalarySplit(event)" class="p-5 space-y-4 overflow-y-auto">
+        <form onsubmit="submitSalarySplit(event, ${safeBatchParam}, ${safeMonthParam}, ${safeDateParam})" class="p-5 space-y-4 overflow-y-auto">
           <div class="grid grid-cols-12 gap-2.5">
             <div class="col-span-5">
               <label class="block text-[11px] font-bold text-stoneInk-700 mb-1">Importe a repartir (€)</label>
@@ -3072,7 +3095,7 @@ ${capCompCardHtml}
               <select id="splitMonthSelect" onchange="onSplitMonthChange()"
                 class="w-full bg-white border border-cream-300 rounded-xl px-2.5 py-2.5 text-xs font-bold text-stoneInk-900 focus:outline-none">
                 ${MONTHS_FULL.map((m, i) => `
-                  <option value="${i}" ${i === selectedMonth ? 'selected' : ''}>${m}</option>
+                  <option value="${i}" ${i === targetMonth ? 'selected' : ''}>${m}</option>
                 `).join('')}
               </select>
             </div>
@@ -3099,36 +3122,55 @@ ${capCompCardHtml}
             <span id="splitDiffLabel" class="text-amber-300 font-bold">Introduce importe</span>
           </div>
 
-          <button type="submit" id="splitConfirmBtn" disabled
-            class="w-full py-3.5 rounded-2xl bg-emeraldPro-700 hover:bg-emeraldPro-600 text-white font-extrabold text-sm shadow-md transition-all opacity-40 cursor-not-allowed">
-            Aceptar y Abonar en Capítulos
-          </button>
+          <div class="flex gap-2">
+            ${isEditingBatch ? `
+              <button type="button" onclick="deleteSalarySplitBatch(${safeBatchParam}, ${safeMonthParam}, ${safeDateParam})"
+                title="Eliminar este reparto de sueldo completo"
+                class="px-4 py-3.5 rounded-2xl bg-rose-50 hover:bg-rose-100 text-rose-600 font-bold text-sm">
+                <i class="ph-bold ph-trash text-lg"></i>
+              </button>
+            ` : ''}
+            <button type="submit" id="splitConfirmBtn" disabled
+              class="flex-1 py-3.5 rounded-2xl bg-emeraldPro-700 hover:bg-emeraldPro-600 text-white font-extrabold text-sm shadow-md transition-all opacity-40 cursor-not-allowed">
+              ${isEditingBatch ? 'Guardar Cambios del Reparto' : 'Aceptar y Abonar en Capítulos'}
+            </button>
+          </div>
         </form>
       `);
 
-      renderSplitRowsForMonth(selectedMonth, true);
+      renderSplitRowsForMonth(targetMonth, !isEditingBatch, existingBatchTxs);
     }
 
     function onSplitMonthChange() {
       const mIdx = parseInt(document.getElementById('splitMonthSelect').value, 10);
-      renderSplitRowsForMonth(mIdx, true);
+      renderSplitRowsForMonth(mIdx, true, []);
     }
 
-    function renderSplitRowsForMonth(mIdx, autoPrefill = false) {
+    function renderSplitRowsForMonth(mIdx, autoPrefill = false, existingBatchTxs = []) {
       const book = getActiveBook();
       const { chapters } = analyzeBook(book, mIdx);
-      const activeChapters = chapters.filter(c => !c.closed);
+      const batchByChId = new Map();
+      existingBatchTxs.forEach(t => {
+        batchByChId.set(t.chapterId, Number(((batchByChId.get(t.chapterId) || 0) + (Number(t.amount) || 0)).toFixed(2)));
+      });
+
+      const activeChapters = chapters.filter(c => !c.closed || batchByChId.has(c.id));
       const monthName = MONTHS_SHORT[mIdx];
 
       const totalAlreadyMonth = activeChapters.reduce((s, c) => s + c.monthSalaryIncome, 0);
       const totalPendingMonth = activeChapters.reduce((s, c) => s + Math.max(0, c.quota - c.monthSalaryIncome), 0);
 
-      document.getElementById('splitMonthAlreadyBanner').innerHTML = totalAlreadyMonth > 0
-        ? `Ya repartido en ${monthName}: <strong class="font-mono text-emeraldPro-700">${fmtEur(totalAlreadyMonth)}</strong>`
-        : `Sin repartos previos en ${monthName}`;
+      document.getElementById('splitMonthAlreadyBanner').innerHTML = existingBatchTxs.length > 0
+        ? `Editando reparto existente en ${monthName} (${existingBatchTxs.length} capítulos)`
+        : totalAlreadyMonth > 0
+          ? `Ya repartido en ${monthName}: <strong class="font-mono text-emeraldPro-700">${fmtEur(totalAlreadyMonth)}</strong>`
+          : `Sin repartos previos en ${monthName}`;
 
-      if (autoPrefill) {
-        const totalInput = document.getElementById('splitTotalInput');
+      const totalInput = document.getElementById('splitTotalInput');
+      if (existingBatchTxs.length > 0) {
+        const batchSum = existingBatchTxs.reduce((s, t) => s + (Number(t.amount) || 0), 0);
+        totalInput.value = batchSum.toFixed(2);
+      } else if (autoPrefill) {
         if (totalPendingMonth > 0) {
           totalInput.value = totalPendingMonth.toFixed(2);
         } else {
@@ -3139,9 +3181,10 @@ ${capCompCardHtml}
 
       const container = document.getElementById('splitChaptersRows');
       container.innerHTML = activeChapters.map(ch => {
-        const already = ch.monthSalaryIncome;
+        const batchVal = batchByChId.get(ch.id) || 0;
+        const already = Math.max(0, ch.monthSalaryIncome - batchVal);
         const pending = Number(Math.max(0, ch.quota - already).toFixed(2));
-        const initialVal = autoPrefill ? pending : 0;
+        const initialVal = existingBatchTxs.length > 0 ? batchVal : (autoPrefill ? pending : 0);
 
         return `
           <div class="flex items-center justify-between gap-2.5 bg-white border border-cream-300 rounded-xl px-3 py-2.5">
@@ -3237,7 +3280,42 @@ ${capCompCardHtml}
       }
     }
 
-    function submitSalarySplit(e) {
+    function deleteSalarySplitBatch(editBatchId = null, editMonthIdx = null, editDateStr = null) {
+      const book = getActiveBook();
+      const ws = getWorkspaceInfo(book.category);
+      let removedTxs = [];
+
+      if (editBatchId) {
+        removedTxs = book.transactions.filter(t => t.splitBatchId === editBatchId);
+        book.transactions = book.transactions.filter(t => t.splitBatchId !== editBatchId);
+      } else if (editMonthIdx !== null) {
+        removedTxs = book.transactions.filter(t =>
+          t.source === 'salary' &&
+          getTxMonth(t) === Number(editMonthIdx) &&
+          (!editDateStr || t.date === editDateStr)
+        );
+        book.transactions = book.transactions.filter(t =>
+          !(t.source === 'salary' &&
+            getTxMonth(t) === Number(editMonthIdx) &&
+            (!editDateStr || t.date === editDateStr))
+        );
+      }
+
+      const removedSum = removedTxs.reduce((s, t) => s + (Number(t.amount) || 0), 0);
+      const mLabel = editMonthIdx !== null ? MONTHS_FULL[Number(editMonthIdx)] : '';
+      logAuditEvent(
+        'salary',
+        `Reparto de sueldo eliminado${mLabel ? ' (' + mLabel + ')' : ''}`,
+        `Eliminados ${fmtEur(removedSum)} (${removedTxs.length} abonos)`,
+        `${ws.name} · ${book.year}`
+      );
+      saveState();
+      closeModal();
+      renderAll();
+      showToast('Reparto de sueldo eliminado');
+    }
+
+    function submitSalarySplit(e, editBatchId = null, editMonthIdx = null, editDateStr = null) {
       e.preventDefault();
       const targetTotal = parseFloat(document.getElementById('splitTotalInput').value) || 0;
       const inputs = Array.from(document.querySelectorAll('.split-input'));
@@ -3258,12 +3336,26 @@ ${capCompCardHtml}
       const mIdx = parseInt(document.getElementById('splitMonthSelect').value, 10);
       const dateStr = document.getElementById('splitDateInput').value || getTodayISO();
 
+      // Si estábamos editando un reparto previo, retiramos sus apuntes anteriores antes de insertar los nuevos
+      const isEditing = Boolean(editBatchId) || editMonthIdx !== null;
+      if (editBatchId) {
+        book.transactions = book.transactions.filter(t => t.splitBatchId !== editBatchId);
+      } else if (editMonthIdx !== null) {
+        book.transactions = book.transactions.filter(t =>
+          !(t.source === 'salary' &&
+            getTxMonth(t) === Number(editMonthIdx) &&
+            (!editDateStr || t.date === editDateStr))
+        );
+      }
+
+      const batchId = editBatchId || `split_${Date.now()}`;
       let added = 0;
       inputs.forEach((inp, idx) => {
         const val = parseFloat(inp.value) || 0;
         if (Math.abs(val) > 0.001) {
           book.transactions.push({
             id: `tx_${Date.now()}_${idx}`,
+            splitBatchId: batchId,
             type: 'income',
             source: 'salary',
             chapterId: inp.dataset.splitCh,
@@ -3286,14 +3378,15 @@ ${capCompCardHtml}
       const wsSplit = getWorkspaceInfo(book.category);
       logAuditEvent(
         'salary',
-        `Reparto de sueldo (${MONTHS_FULL[mIdx]})`,
+        isEditing ? `Reparto de sueldo editado (${MONTHS_FULL[mIdx]})` : `Reparto de sueldo (${MONTHS_FULL[mIdx]})`,
         `Total repartido: ${fmtEur(targetTotal)} en ${added} capítulos (fecha ${dateStr})`,
-        `${wsSplit.name} · ${book.year}`
+        `${wsSplit.name} · ${book.year}`,
+        { kind: 'salary', bookId: book.id, batchId, month: mIdx, date: dateStr }
       );
       saveState();
       closeModal();
       renderAll();
-      showToast(`Sueldo repartido en ${added} capítulos`);
+      showToast(isEditing ? `Reparto actualizado (${added} capítulos)` : `Sueldo repartido en ${added} capítulos`);
     }
 
     // --- B. MODAL NUEVO / EDITAR APUNTE (FECHA = HOY + CREACIÓN AUTOMÁTICA DE AÑO FUTURO) ---
@@ -3578,15 +3671,17 @@ ${capCompCardHtml}
       const { book: destinationBook, created: wasYearCreated } = ensureBookForYearInCategory(activeBook.category, txYear);
       const resolvedFromChId = resolveChapterInTargetBook(activeBook, chapterId, destinationBook);
 
+      let savedRefTxId = '';
       if (mode === 'transfer') {
         const resolvedToChId = resolveChapterInTargetBook(activeBook, destChapterId, destinationBook);
         const fromCh = destinationBook.chapters.find(c => c.id === resolvedFromChId);
         const toCh = destinationBook.chapters.find(c => c.id === resolvedToChId);
         const trId = 'tr_' + Date.now();
         const absAmt = Number(Math.abs(amount).toFixed(2));
+        savedRefTxId = `${trId}_out`;
 
         destinationBook.transactions.push({
-          id: `${trId}_out`,
+          id: savedRefTxId,
           transferId: trId,
           type: 'expense',
           chapterId: resolvedFromChId,
@@ -3610,8 +3705,9 @@ ${capCompCardHtml}
           month: monthIdx
         });
       } else {
+        savedRefTxId = txId || ('tx_' + Date.now());
         destinationBook.transactions.push({
-          id: txId || ('tx_' + Date.now()),
+          id: savedRefTxId,
           type: mode,
           source: mode === 'income' ? 'extra' : undefined,
           chapterId: resolvedFromChId,
@@ -3632,7 +3728,8 @@ ${capCompCardHtml}
           'workspace',
           `Año ${txYear} creado automáticamente`,
           `Creado al registrar un apunte con fecha ${date}`,
-          `${destWs.name} · ${txYear}`
+          `${destWs.name} · ${txYear}`,
+          { kind: 'workspace', workspaceId: destinationBook.category, bookId: destinationBook.id }
         );
       }
 
@@ -3643,7 +3740,8 @@ ${capCompCardHtml}
           'tx',
           txId ? 'Traspaso editado' : 'Nuevo traspaso entre capítulos',
           `${fmtEur(Math.abs(amount))} de "${fromChLabel}" a "${toChLabel}" · "${concept}" (${date})${prevTxSummary ? ' · Antes: ' + prevTxSummary : ''}`,
-          `${destWs.name} · ${txYear}`
+          `${destWs.name} · ${txYear}`,
+          { kind: 'tx', bookId: destinationBook.id, txId: savedRefTxId }
         );
       } else {
         const signStr = mode === 'income' ? '+' : '-';
@@ -3652,7 +3750,8 @@ ${capCompCardHtml}
           'tx',
           txId ? `Apunte editado (${typeWord})` : `Nuevo ${typeWord}`,
           `${signStr}${fmtEur(amount)} en "${fromChLabel}" · "${concept}" (${date})${note ? ' · Nota: ' + note : ''}${prevTxSummary ? ' · Antes: ' + prevTxSummary : ''}`,
-          `${destWs.name} · ${txYear}`
+          `${destWs.name} · ${txYear}`,
+          { kind: 'tx', bookId: destinationBook.id, txId: savedRefTxId }
         );
       }
 
@@ -3835,7 +3934,7 @@ ${capCompCardHtml}
       ch.closed = false;
       ch.closedDate = null;
       ch.closedMonth = null;
-      logAuditEvent('chapter', 'Capítulo reactivado', `Se ha vuelto a activar "${ch.name}"`);
+      logAuditEvent('chapter', 'Capítulo reactivado', `Se ha vuelto a activar "${ch.name}"`, '', { kind: 'chapter', bookId: book.id, chapterId: ch.id });
       saveState();
       closeModal();
       renderAll();
@@ -3991,7 +4090,7 @@ ${capCompCardHtml}
       ch.closedMonth = monthIdx;
       ch.quota = 0;
 
-      logAuditEvent('chapter', 'Capítulo desactivado', `"${ch.name}" desactivado con saldo 0,00 € (fecha ${date})`);
+      logAuditEvent('chapter', 'Capítulo desactivado', `"${ch.name}" desactivado con saldo 0,00 € (fecha ${date})`, '', { kind: 'chapter', bookId: book.id, chapterId: ch.id });
       saveState();
       closeModal();
       renderAll();
@@ -4083,7 +4182,9 @@ ${capCompCardHtml}
       logAuditEvent(
         'chapter',
         'Capítulo desactivado con traspaso',
-        `Traspasados ${fmtEur(bal)} de "${sourceCh.name}" a "${targetCh.name}" y desactivado "${sourceCh.name}"`
+        `Traspasados ${fmtEur(bal)} de "${sourceCh.name}" a "${targetCh.name}" y desactivado "${sourceCh.name}"`,
+        '',
+        { kind: 'chapter', bookId: book.id, chapterId: sourceCh.id }
       );
       saveState();
       closeModal();
@@ -4278,7 +4379,9 @@ ${capCompCardHtml}
       logAuditEvent(
         'chapter',
         'Saldo inicial modificado',
-        `"${ch.name}": de ${fmtEur(oldInitVal)} a ${fmtEur(ch.initialBalance)}`
+        `"${ch.name}": de ${fmtEur(oldInitVal)} a ${fmtEur(ch.initialBalance)}`,
+        '',
+        { kind: 'chapter', bookId: book.id, chapterId: ch.id }
       );
       saveState();
       closeModal();
@@ -4359,7 +4462,9 @@ ${capCompCardHtml}
       logAuditEvent(
         'chapter',
         'Capítulo editado',
-        `"${ch.name}" · Cuota: ${fmtEur(ch.quota)}/mes · S. Inicial: ${fmtEur(ch.initialBalance)}${chosenGroup ? ' · Cat: ' + chosenGroup : ''}`
+        `"${ch.name}" · Cuota: ${fmtEur(ch.quota)}/mes · S. Inicial: ${fmtEur(ch.initialBalance)}${chosenGroup ? ' · Cat: ' + chosenGroup : ''}`,
+        '',
+        { kind: 'chapter', bookId: book.id, chapterId: ch.id }
       );
       saveState();
       closeModal();
@@ -4435,7 +4540,9 @@ ${capCompCardHtml}
       logAuditEvent(
         'chapter',
         'Nuevo capítulo creado',
-        `"${name}" · Cuota: ${fmtEur(createdCh.quota)}/mes · S. Inicial: ${fmtEur(createdCh.initialBalance)}${groupName ? ' · Cat: ' + groupName : ''}`
+        `"${name}" · Cuota: ${fmtEur(createdCh.quota)}/mes · S. Inicial: ${fmtEur(createdCh.initialBalance)}${groupName ? ' · Cat: ' + groupName : ''}`,
+        '',
+        { kind: 'chapter', bookId: book.id, chapterId: createdCh.id }
       );
       saveState();
       closeModal();
@@ -4898,7 +5005,8 @@ ${capCompCardHtml}
         'chapter',
         'Saldos iniciales sincronizados',
         `Cuadrados saldos iniciales de ${targetBook.year} con cierre de ${prevBook.year} (${updatedCount} capítulos actualizados)`,
-        `${targetWs.name} · ${targetBook.year}`
+        `${targetWs.name} · ${targetBook.year}`,
+        { kind: 'workspace', workspaceId: targetBook.category, bookId: targetBook.id }
       );
       saveState();
       closeModal();
@@ -5020,7 +5128,7 @@ ${capCompCardHtml}
       chartInspectMonth = null;
       chartInspectYear = null;
       chartCapCompInspectIdx = null;
-      logAuditEvent('workspace', 'Nuevo bloque creado', `Creado el bloque "${name}" (${CURRENT_REAL_YEAR})`, name);
+      logAuditEvent('workspace', 'Nuevo bloque creado', `Creado el bloque "${name}" (${CURRENT_REAL_YEAR})`, name, { kind: 'workspace', workspaceId: blockId, bookId: newBookId });
       saveState();
       closeModal();
       renderAll();
@@ -5079,7 +5187,7 @@ ${capCompCardHtml}
       const target = getWorkspaces().find(w => w.id === wsId);
       if (!target) return;
       target.closed = false;
-      logAuditEvent('workspace', 'Bloque reactivado', `Reactivado el bloque "${target.name}"`, target.name);
+      logAuditEvent('workspace', 'Bloque reactivado', `Reactivado el bloque "${target.name}"`, target.name, { kind: 'workspace', workspaceId: wsId });
       saveState();
       closeModal();
       renderAll();
@@ -5295,7 +5403,8 @@ ${capCompCardHtml}
         'workspace',
         `Nuevo año ${year} creado`,
         srcId === 'blank' ? 'Creado vacío (0 capítulos)' : `Heredados ${chapters.length} capítulos activos`,
-        `${ws.name} · ${year}`
+        `${ws.name} · ${year}`,
+        { kind: 'workspace', workspaceId: cat, bookId: newId }
       );
       saveState();
       closeModal();
@@ -5406,16 +5515,246 @@ ${capCompCardHtml}
     let auditFilterActor = 'all';
     let auditFilterCategory = 'all';
     let auditFilterSearch = '';
+    let auditFilterDateFrom = '';
+    let auditFilterDateTo = '';
+
+    function getFilteredAuditLogs() {
+      const logs = Array.isArray(state.auditLog) ? state.auditLog : [];
+      const q = (auditFilterSearch || '').trim().toLowerCase();
+
+      return logs.filter(item => {
+        if (auditFilterActor !== 'all' && (item.actorEmail || '').toLowerCase() !== auditFilterActor) {
+          return false;
+        }
+        if (auditFilterCategory !== 'all' && item.category !== auditFilterCategory) {
+          return false;
+        }
+        if (auditFilterDateFrom || auditFilterDateTo) {
+          const itemDay = item.timestamp ? item.timestamp.slice(0, 10) : '';
+          if (auditFilterDateFrom && itemDay && itemDay < auditFilterDateFrom) return false;
+          if (auditFilterDateTo && itemDay && itemDay > auditFilterDateTo) return false;
+        }
+        if (q) {
+          const blob = `${item.action || ''} ${item.detail || ''} ${item.context || ''} ${item.actorEmail || ''} ${item.actorName || ''}`.toLowerCase();
+          if (!blob.includes(q)) return false;
+        }
+        return true;
+      });
+    }
+
+    function clearAuditFilters() {
+      auditFilterActor = 'all';
+      auditFilterCategory = 'all';
+      auditFilterSearch = '';
+      auditFilterDateFrom = '';
+      auditFilterDateTo = '';
+
+      const sInp = document.getElementById('auditSearchInput');
+      const aSel = document.getElementById('auditActorSelect');
+      const cSel = document.getElementById('auditCategorySelect');
+      const dFrom = document.getElementById('auditDateFromInput');
+      const dTo = document.getElementById('auditDateToInput');
+      if (sInp) sInp.value = '';
+      if (aSel) aSel.value = 'all';
+      if (cSel) cSel.value = 'all';
+      if (dFrom) dFrom.value = '';
+      if (dTo) dTo.value = '';
+
+      renderAuditHistoryList();
+      showToast('Filtros de historial limpiados');
+    }
+
+    function exportAuditHistoryCSV() {
+      const filtered = getFilteredAuditLogs();
+      if (filtered.length === 0) {
+        showToast('No hay registros en el historial para exportar', 'error');
+        return;
+      }
+
+      const spaceLabel = currentSpaceInfo ? currentSpaceInfo.label : 'MisSobres';
+      const categoryNames = {
+        tx: 'Apunte / Traspaso',
+        salary: 'Reparto sueldo',
+        chapter: 'Capítulo / Saldo',
+        workspace: 'Bloque / Año',
+        system: 'Sistema'
+      };
+
+      const rows = [[
+        'Fecha y Hora',
+        'Persona',
+        'Correo Gmail',
+        'Tipo',
+        'Accion',
+        'Detalle',
+        'Bloque y Ano'
+      ]];
+
+      filtered.forEach(item => {
+        const d = item.timestamp ? new Date(item.timestamp) : null;
+        let dateTimeStr = item.timestamp || '';
+        if (d && !isNaN(d.getTime())) {
+          const dd = String(d.getDate()).padStart(2, '0');
+          const mm = String(d.getMonth() + 1).padStart(2, '0');
+          const yyyy = d.getFullYear();
+          const hh = String(d.getHours()).padStart(2, '0');
+          const min = String(d.getMinutes()).padStart(2, '0');
+          const ss = String(d.getSeconds()).padStart(2, '0');
+          dateTimeStr = `${dd}/${mm}/${yyyy} ${hh}:${min}:${ss}`;
+        }
+
+        rows.push([
+          `"${dateTimeStr}"`,
+          `"${(item.actorName || '').replace(/"/g, '""')}"`,
+          `"${(item.actorEmail || '').replace(/"/g, '""')}"`,
+          `"${(categoryNames[item.category] || item.category || '').replace(/"/g, '""')}"`,
+          `"${(item.action || '').replace(/"/g, '""')}"`,
+          `"${(item.detail || '').replace(/"/g, '""')}"`,
+          `"${(item.context || '').replace(/"/g, '""')}"`
+        ]);
+      });
+
+      const csv = '\uFEFF' + rows.map(r => r.join(';')).join('\n');
+      const cleanSpace = spaceLabel.replace(/[^a-zA-Z0-9_-]+/g, '_');
+      triggerDownload(csv, `Historial_${cleanSpace}_${getTodayISO()}.csv`, 'text/csv;charset=utf-8;');
+      showToast(`Historial exportado (${filtered.length} registros)`);
+    }
+
+    /**
+     * Resuelve si una entrada del historial sigue teniendo un elemento editable en la app
+     * (apunte, traspaso, reparto de sueldo, capítulo o bloque/año).
+     */
+    function resolveAuditTarget(item) {
+      if (!item) return null;
+
+      // 1. Si tiene referencia explícita guardada
+      if (item.ref && item.ref.kind) {
+        const r = item.ref;
+        const targetBook = r.bookId ? state.books.find(b => b.id === r.bookId) : null;
+
+        if (r.kind === 'tx' && targetBook && r.txId) {
+          const tx = targetBook.transactions.find(t => t.id === r.txId);
+          if (tx) return { kind: 'tx', book: targetBook, txId: tx.id };
+        }
+        if (r.kind === 'salary' && targetBook) {
+          const hasBatch = r.batchId && targetBook.transactions.some(t => t.splitBatchId === r.batchId);
+          if (hasBatch) {
+            return { kind: 'salary', book: targetBook, batchId: r.batchId, month: r.month ?? null, date: r.date || null };
+          }
+          const hasFallback = typeof r.month === 'number' && targetBook.transactions.some(t =>
+            t.source === 'salary' && getTxMonth(t) === r.month && (!r.date || t.date === r.date)
+          );
+          if (hasFallback) {
+            return { kind: 'salary', book: targetBook, batchId: null, month: r.month, date: r.date || null };
+          }
+        }
+        if (r.kind === 'chapter' && targetBook && r.chapterId) {
+          const ch = targetBook.chapters.find(c => c.id === r.chapterId);
+          if (ch) return { kind: 'chapter', book: targetBook, chapterId: ch.id };
+        }
+        if (r.kind === 'workspace' && r.workspaceId) {
+          const ws = getWorkspaces().find(w => w.id === r.workspaceId);
+          if (ws) return { kind: 'workspace', workspaceId: ws.id, book: targetBook };
+        }
+      }
+
+      // 2. Fallback para registros antiguos sin `ref`: intentamos localizarlo por contexto y detalle
+      if (item.context && item.context.includes('·')) {
+        const parts = item.context.split('·').map(s => s.trim());
+        const wsName = (parts[0] || '').toLowerCase();
+        const yr = parseInt(parts[1], 10);
+        const ws = getWorkspaces().find(w => (w.name || '').trim().toLowerCase() === wsName);
+        const targetBook = ws && !isNaN(yr)
+          ? state.books.find(b => b.category === ws.id && Number(b.year) === yr)
+          : null;
+
+        if (targetBook && item.category === 'salary') {
+          const dateMatch = (item.detail || '').match(/fecha\s+(\d{4}-\d{2}-\d{2})/);
+          const foundDate = dateMatch ? dateMatch[1] : null;
+          const salTx = targetBook.transactions.find(t =>
+            t.source === 'salary' && (!foundDate || t.date === foundDate)
+          );
+          if (salTx) {
+            return {
+              kind: 'salary',
+              book: targetBook,
+              batchId: salTx.splitBatchId || null,
+              month: getTxMonth(salTx),
+              date: salTx.date || foundDate
+            };
+          }
+        }
+
+        if (targetBook && item.category === 'tx') {
+          const dateMatch = (item.detail || '').match(/\((\d{4}-\d{2}-\d{2})\)/);
+          const conceptMatch = (item.detail || '').match(/·\s*"([^"]+)"/);
+          const foundDate = dateMatch ? dateMatch[1] : null;
+          const foundConcept = conceptMatch ? conceptMatch[1].toLowerCase() : null;
+          if (foundDate && foundConcept) {
+            const tx = targetBook.transactions.find(t =>
+              t.date === foundDate && (t.concept || '').toLowerCase().includes(foundConcept)
+            );
+            if (tx) return { kind: 'tx', book: targetBook, txId: tx.id };
+          }
+        }
+
+        if (targetBook && item.category === 'chapter') {
+          const chMatch = (item.detail || '').match(/^"([^"]+)"/);
+          if (chMatch) {
+            const chName = chMatch[1].trim().toLowerCase();
+            const ch = targetBook.chapters.find(c => (c.name || '').trim().toLowerCase() === chName);
+            if (ch) return { kind: 'chapter', book: targetBook, chapterId: ch.id };
+          }
+        }
+      }
+
+      return null;
+    }
+
+    function openAuditItemEditor(auditId) {
+      const logs = Array.isArray(state.auditLog) ? state.auditLog : [];
+      const item = logs.find(x => x.id === auditId);
+      if (!item) return;
+
+      const resolved = resolveAuditTarget(item);
+      if (!resolved) {
+        showToast('Este registro ya fue eliminado o no tiene edición directa', 'error');
+        return;
+      }
+
+      // Cambiamos al bloque y año correspondiente si es distinto al actual
+      if (resolved.book) {
+        state.activeCategory = resolved.book.category;
+        state.activeBookId = resolved.book.id;
+        renderAll();
+      } else if (resolved.workspaceId) {
+        state.activeCategory = resolved.workspaceId;
+        const list = getBooksByCategory(resolved.workspaceId);
+        if (list.length > 0) state.activeBookId = list[0].id;
+        renderAll();
+      }
+
+      if (resolved.kind === 'tx') {
+        openTxModal(resolved.txId);
+      } else if (resolved.kind === 'salary') {
+        openSalarySplitModal(resolved.batchId, resolved.month, resolved.date);
+      } else if (resolved.kind === 'chapter') {
+        openChapterModal(resolved.chapterId);
+      } else if (resolved.kind === 'workspace') {
+        openWorkspaceModal();
+      }
+    }
 
     function openAuditHistoryModal() {
       auditFilterActor = 'all';
       auditFilterCategory = 'all';
       auditFilterSearch = '';
+      auditFilterDateFrom = '';
+      auditFilterDateTo = '';
 
       const logs = Array.isArray(state.auditLog) ? state.auditLog : [];
       const spaceLabel = currentSpaceInfo ? currentSpaceInfo.label : 'Espacio';
 
-      // Obtener lista de usuarios que aparecen en el historial o autorizados en este espacio
       const actorSet = new Set();
       logs.forEach(item => {
         if (item.actorEmail) actorSet.add(item.actorEmail.toLowerCase());
@@ -5435,6 +5774,11 @@ ${capCompCardHtml}
             <h3 class="font-extrabold text-base text-stoneInk-900">Historial de movimientos</h3>
           </div>
           <div class="flex items-center gap-1.5">
+            <button onclick="exportAuditHistoryCSV()" title="Exportar historial a Excel (CSV)"
+              class="px-2.5 py-1.5 rounded-xl bg-emeraldPro-50 hover:bg-emeraldPro-100 border border-emeraldPro-700/25 text-emeraldPro-700 text-[11px] font-extrabold flex items-center gap-1">
+              <i class="ph-bold ph-file-xls text-sm"></i>
+              <span>Excel</span>
+            </button>
             <button onclick="openSettingsModal()" title="Volver a Ajustes"
               class="w-8 h-8 rounded-full bg-cream-100 hover:bg-cream-200 flex items-center justify-center text-stoneInk-700">
               <i class="ph-bold ph-arrow-left"></i>
@@ -5447,7 +5791,7 @@ ${capCompCardHtml}
         </div>
 
         <div class="p-4 sm:p-5 overflow-y-auto space-y-3">
-          <!-- Buscador y filtros por persona y tipo de acción -->
+          <!-- Buscador y filtros por persona, tipo de acción y rango de fechas -->
           <div class="bg-white border border-cream-300 rounded-2xl p-3 space-y-2">
             <div class="relative">
               <i class="ph-bold ph-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-stoneInk-400 text-sm"></i>
@@ -5472,11 +5816,32 @@ ${capCompCardHtml}
                 <option value="workspace">Bloques y años</option>
               </select>
             </div>
+
+            <div class="grid grid-cols-12 gap-1.5 items-center pt-0.5">
+              <div class="col-span-5">
+                <label class="block text-[9px] font-bold uppercase text-stoneInk-400 mb-0.5 pl-1">Desde</label>
+                <input type="date" id="auditDateFromInput"
+                  onchange="auditFilterDateFrom = this.value; renderAuditHistoryList();"
+                  class="w-full bg-cream-100 border border-cream-300 rounded-xl px-2 py-1.5 text-[11px] font-bold text-stoneInk-800 focus:outline-none" />
+              </div>
+              <div class="col-span-5">
+                <label class="block text-[9px] font-bold uppercase text-stoneInk-400 mb-0.5 pl-1">Hasta</label>
+                <input type="date" id="auditDateToInput"
+                  onchange="auditFilterDateTo = this.value; renderAuditHistoryList();"
+                  class="w-full bg-cream-100 border border-cream-300 rounded-xl px-2 py-1.5 text-[11px] font-bold text-stoneInk-800 focus:outline-none" />
+              </div>
+              <div class="col-span-2 pt-3.5">
+                <button type="button" onclick="clearAuditFilters()" title="Limpiar filtros"
+                  class="w-full bg-terra-50 hover:bg-terra-100 text-terra-600 border border-terra-600/20 rounded-xl py-1.5 flex items-center justify-center transition-all active:scale-95">
+                  <i class="ph-bold ph-broom text-sm"></i>
+                </button>
+              </div>
+            </div>
           </div>
 
           <div id="auditCountBanner" class="text-[11px] font-semibold text-stoneInk-500 px-1 flex items-center justify-between"></div>
 
-          <div id="auditListContainer" class="space-y-2 max-h-[52vh] overflow-y-auto pr-0.5"></div>
+          <div id="auditListContainer" class="space-y-2 max-h-[48vh] overflow-y-auto pr-0.5"></div>
         </div>
       `);
 
@@ -5489,26 +5854,14 @@ ${capCompCardHtml}
       if (!container) return;
 
       const logs = Array.isArray(state.auditLog) ? state.auditLog : [];
-      const q = (auditFilterSearch || '').trim().toLowerCase();
-
-      const filtered = logs.filter(item => {
-        if (auditFilterActor !== 'all' && (item.actorEmail || '').toLowerCase() !== auditFilterActor) {
-          return false;
-        }
-        if (auditFilterCategory !== 'all' && item.category !== auditFilterCategory) {
-          return false;
-        }
-        if (q) {
-          const blob = `${item.action || ''} ${item.detail || ''} ${item.context || ''} ${item.actorEmail || ''} ${item.actorName || ''}`.toLowerCase();
-          if (!blob.includes(q)) return false;
-        }
-        return true;
-      });
+      const filtered = getFilteredAuditLogs();
 
       if (countBanner) {
         countBanner.innerHTML = `
-          <span>Mostrando <strong>${filtered.length}</strong> de ${logs.length} registros</span>
-          <span>Máx. ${MAX_AUDIT_ENTRIES} últimos</span>
+          <span>Mostrando <strong>${filtered.length}</strong> de ${logs.length} · Toca un registro para editar</span>
+          <button type="button" onclick="exportAuditHistoryCSV()" class="text-emeraldPro-700 font-extrabold underline shrink-0">
+            Exportar Excel
+          </button>
         `;
       }
 
@@ -5536,6 +5889,8 @@ ${capCompCardHtml}
 
       container.innerHTML = filtered.map(item => {
         const badge = categoryBadgeMap[item.category] || categoryBadgeMap.system;
+        const target = resolveAuditTarget(item);
+        const isEditable = Boolean(target);
         const whoEmail = (item.actorEmail || '').trim();
         const whoName = (item.actorName || '').trim();
         const whoLabel = whoName && whoEmail && whoName.toLowerCase() !== whoEmail.toLowerCase()
@@ -5543,7 +5898,12 @@ ${capCompCardHtml}
           : (whoEmail || whoName || 'Usuario');
 
         return `
-          <div class="bg-white border border-cream-300 rounded-2xl p-3 shadow-sm space-y-1.5">
+          <div ${isEditable ? `onclick="openAuditItemEditor('${esc(item.id)}')"` : ''}
+            class="bg-white border border-cream-300 rounded-2xl p-3 shadow-sm space-y-1.5 ${
+              isEditable
+                ? 'hover:bg-cream-50 hover:border-emeraldPro-700/40 active:scale-[0.99] transition-all cursor-pointer'
+                : 'opacity-85'
+            }">
             <div class="flex items-start justify-between gap-2">
               <div class="flex items-center gap-2 min-w-0">
                 <div class="w-7 h-7 rounded-lg ${badge.bg} flex items-center justify-center shrink-0">
@@ -5551,9 +5911,12 @@ ${capCompCardHtml}
                 </div>
                 <p class="text-xs font-extrabold text-stoneInk-900 truncate">${esc(item.action)}</p>
               </div>
-              <span class="font-mono text-[10px] font-bold text-stoneInk-500 bg-cream-100 px-2 py-0.5 rounded-md whitespace-nowrap shrink-0">
-                ${esc(formatAuditTimestamp(item.timestamp))}
-              </span>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <span class="font-mono text-[10px] font-bold text-stoneInk-500 bg-cream-100 px-2 py-0.5 rounded-md whitespace-nowrap">
+                  ${esc(formatAuditTimestamp(item.timestamp))}
+                </span>
+                ${isEditable ? `<i class="ph-bold ph-pencil-simple text-xs text-emeraldPro-700"></i>` : ''}
+              </div>
             </div>
 
             ${item.detail ? `
@@ -5576,7 +5939,7 @@ ${capCompCardHtml}
       }).join('');
     }
 
-    function exportBookCSV() {
+        function exportBookCSV() {
       const book = getActiveBook();
       const ws = getWorkspaceInfo(book.category);
       const chMap = Object.fromEntries(book.chapters.map(c => [c.id, c.name]));
