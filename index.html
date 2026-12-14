@@ -466,6 +466,7 @@
     let firestoreUnsubscribe = null;
     let isApplyingRemoteSnapshot = false;
     let cloudSaveTimer = null;
+    let isCloudSyncInFlight = false;
     let currentSyncStatus = 'synced'; // 'synced' | 'saving' | 'offline' | 'pending' | 'error'
 
     function resolveSpaceForEmail(email) {
@@ -987,28 +988,116 @@
       return merged;
     }
 
+    function promiseWithTimeout(promise, ms, label = 'timeout') {
+      let timerId;
+      const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(() => reject(new Error(label)), ms);
+      });
+      return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timerId));
+    }
+
+    /**
+     * Subida directa por REST API de Firestore como respaldo ultrarrápido si el socket WebChannel
+     * de Firestore SDK se queda bloqueado tras salir del modo avión.
+     */
+    async function uploadStateViaFirestoreREST(spaceId, stateObj, userEmail) {
+      if (!fbAuth || !fbAuth.currentUser) throw new Error('Sin usuario autenticado');
+      const idToken = await promiseWithTimeout(fbAuth.currentUser.getIdToken(false), 4000, 'token_timeout');
+      const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents/workspaces_data/${encodeURIComponent(spaceId)}?updateMask.fieldPaths=appData&updateMask.fieldPaths=updatedBy&updateMask.fieldPaths=updatedAt`;
+
+      function toFirestoreValue(val) {
+        if (val === null || val === undefined) return { nullValue: null };
+        if (typeof val === 'boolean') return { booleanValue: val };
+        if (typeof val === 'number') {
+          return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+        }
+        if (typeof val === 'string') return { stringValue: val };
+        if (Array.isArray(val)) {
+          return { arrayValue: { values: val.map(toFirestoreValue) } };
+        }
+        if (typeof val === 'object') {
+          const fields = {};
+          Object.keys(val).forEach(k => {
+            if (val[k] !== undefined) {
+              fields[k] = toFirestoreValue(val[k]);
+            }
+          });
+          return { mapValue: { fields } };
+        }
+        return { stringValue: String(val) };
+      }
+
+      const body = {
+        fields: {
+          appData: toFirestoreValue(stateObj),
+          updatedBy: { stringValue: userEmail || '' },
+          updatedAt: { timestampValue: new Date().toISOString() }
+        }
+      };
+
+      const res = await promiseWithTimeout(
+        fetch(url, {
+          method: 'PATCH',
+          headers: {
+            'Authorization': `Bearer ${idToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(body)
+        }),
+        6000,
+        'rest_timeout'
+      );
+
+      if (!res.ok) {
+        const errTxt = await res.text().catch(() => '');
+        throw new Error(`REST HTTP ${res.status}: ${errTxt}`);
+      }
+      return true;
+    }
+
+    function refreshSettingsModalIfOpen() {
+      const overlay = document.getElementById('modalOverlay');
+      const settingsTitle = document.getElementById('settingsCloudStatusSlot');
+      if (overlay && !overlay.classList.contains('hidden') && settingsTitle) {
+        openSettingsModal();
+      }
+    }
+
     async function pushStateToFirestore(targetState, silentOnOffline = true, mergeWithServerFirst = false) {
       if (!currentAuthUser || !currentSpaceInfo) return false;
       if (!navigator.onLine || !fbDb) {
         setPendingOfflineChanges(true);
         updateCloudSyncUI('offline');
+        refreshSettingsModalIfOpen();
         if (!silentOnOffline) {
           showToast('Sin cobertura: guardado en el móvil, se subirá al volver internet');
         }
         return false;
       }
 
+      // Evita ejecuciones solapadas si ya hay una subida activa, salvo que el usuario pulse "Forzar subida"
+      if (isCloudSyncInFlight && silentOnOffline) {
+        return false;
+      }
+
+      isCloudSyncInFlight = true;
       try {
         updateCloudSyncUI('saving');
+        refreshSettingsModalIfOpen();
+
         const docRef = fbDb.collection('workspaces_data').doc(currentSpaceInfo.spaceId);
         let stateToUpload = JSON.parse(JSON.stringify(targetState));
 
-        // Si venimos de estar sin cobertura (o en espacios compartidos), descargamos la última versión real del servidor
-        // y fusionamos ambos estados antes de escribir para que nunca se pisen los apuntes de dos personas.
+        // Si venimos de estar sin cobertura, intentamos leer la última versión del servidor con un límite máximo de 3 s
+        // para que nunca se quede colgado tras salir del modo avión.
         if (mergeWithServerFirst || hasPendingOfflineChanges()) {
           try {
-            const serverSnap = await docRef.get({ source: 'server' });
-            if (serverSnap.exists && serverSnap.data() && serverSnap.data().appData) {
+            const serverSnap = await promiseWithTimeout(
+              docRef.get({ source: 'server' }),
+              3000,
+              'server_get_timeout'
+            );
+            if (serverSnap && serverSnap.exists && serverSnap.data() && serverSnap.data().appData) {
               const merged = mergeRemoteAndLocalStates(serverSnap.data().appData, stateToUpload);
               stateToUpload = merged;
 
@@ -1019,26 +1108,46 @@
               renderAll();
             }
           } catch (fetchErr) {
-            console.warn('No se pudo leer versión del servidor antes de fusionar, subiendo copia local:', fetchErr);
+            console.warn('Lectura rápida del servidor omitida tras reconexión:', fetchErr.message || fetchErr);
           }
         }
 
-        await docRef.set({
-          appData: stateToUpload,
-          updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
-          updatedBy: currentAuthUser.email || ''
-        });
+        // Intentamos primero con el SDK de Firestore (máx. 4,5 s); si el socket tras modo avión sigue dormido,
+        // subimos al instante mediante REST API directa.
+        try {
+          await promiseWithTimeout(
+            docRef.set({
+              appData: stateToUpload,
+              updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+              updatedBy: currentAuthUser.email || ''
+            }),
+            4500,
+            'sdk_set_timeout'
+          );
+        } catch (sdkErr) {
+          console.warn('SDK set lento tras reconexión, usando subida directa REST:', sdkErr.message || sdkErr);
+          await uploadStateViaFirestoreREST(
+            currentSpaceInfo.spaceId,
+            stateToUpload,
+            currentAuthUser.email || ''
+          );
+        }
+
         setPendingOfflineChanges(false);
         updateCloudSyncUI('synced');
+        refreshSettingsModalIfOpen();
         return true;
       } catch (err) {
         console.error('Error sincronizando con Firestore:', err);
         setPendingOfflineChanges(true);
         updateCloudSyncUI(!navigator.onLine ? 'offline' : 'error');
+        refreshSettingsModalIfOpen();
         if (!silentOnOffline) {
-          showToast('Sin conexión: cambios guardados localmente en el móvil');
+          showToast('No se pudo subir aún. Comprueba tu conexión e inténtalo de nuevo.', 'error');
         }
         return false;
+      } finally {
+        isCloudSyncInFlight = false;
       }
     }
 
@@ -5706,7 +5815,7 @@ ${capCompCardHtml}
 
         <div class="p-5 overflow-y-auto space-y-4">
           <!-- Tarjeta de cuenta Google y espacio sincronizado -->
-          <div class="bg-stoneInk-900 text-white rounded-2xl p-4 space-y-3">
+          <div id="settingsCloudStatusSlot" class="bg-stoneInk-900 text-white rounded-2xl p-4 space-y-3">
             <div class="flex items-center justify-between gap-2">
               <div class="min-w-0">
                 <span class="text-[10px] font-bold uppercase tracking-wider text-emerald-400 block">
@@ -6354,7 +6463,10 @@ ${capCompCardHtml}
 
     async function forceSyncNow() {
       if (!currentAuthUser || !currentSpaceInfo) return;
-      const ok = await pushStateToFirestore(state, false);
+      showToast('Sincronizando con la nube...');
+      const localLatest = ensureWorkspacesIntegrity(loadState());
+      state = localLatest;
+      const ok = await pushStateToFirestore(state, false, true);
       if (ok) {
         showToast('Datos sincronizados en la nube');
       }
